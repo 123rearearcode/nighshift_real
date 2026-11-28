@@ -142,6 +142,47 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.6 - 2026-11-29 - Night Shift studio: full ten-role team
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: studio/app-0595 (0.59.5, PR #105, not yet merged)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The studio was run end to end with the AI calls replaced by stubs: every stage's prompt
+was filled from the inputs it receives, and all ten stage output files were written. No live model call was made.
+
+### Added / Changed / Fixed / Removed
+- Changed `tools/studio/nightshift_studio.py` from four roles to ten, run in this order: Team Manager, Visionary,
+  Gameplay Designer & Balancer, Art Bot, Art Polish & Coherence Manager, Programmer, Bug Checker, Performance Tester,
+  Boss Reviewer, Archivist & Antiquarian. Each stage receives the text the stages before it wrote.
+- Provider order per role follows the user's ranking. Art Bot and Art Polish orders were not specified and were
+  chosen here: Art Bot Gemini, OpenAI, Claude; Art Polish Gemini, Claude, OpenAI. The Performance Tester tries OpenAI,
+  Gemini, Claude, skipping any provider with no key.
+- The Programmer uses `PROGRAMMER_ANTHROPIC_MODEL` (default `anthropic/claude-sonnet-5-5`). The Boss Reviewer uses
+  `ANTHROPIC_MODEL` (default `anthropic/claude-opus-5-5`), so the boss is the stronger Claude.
+- Each stage writes its own file in the run folder: 01 brief to 10 archive. The draft pull request body now has the
+  boss verdict and the archivist's run record.
+- Only the Programmer's output changes files. The other roles advise; the Boss Reviewer decides what the pull request says.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/nightshift_studio.py` | M | Ten-role team, per-role models, run record |
+| `project.godot` | M | Version 0.59.6 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.6 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/nightshift_studio.py`: OK.
+- Stubbed pipeline run: all ten stages called, placeholders filled, programmer on Sonnet, boss and others on Opus, ten output files written.
+- Not done: live model calls, Godot run, merge.
+
+### Open decisions
+- Visionary, Art Bot and Art Polish provider order is a default chosen by the author, not the user's ranking.
+- The studio still does not show provider failures in the run folder (the viewer's known gap).
+
+
 ## 0.59.5 - 2026-11-29 - Night Shift Studio window: current tasks, progress and recent runs
 
 - Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
