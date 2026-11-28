@@ -132,6 +132,47 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.3 - 2026-11-29 - Night Shift studio: the runner that works through the roadmap and opens a draft PR
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: feat/day1-0592 (0.59.2, PR #102), which is stacked on feat/laptops-0591 (PR #101) and feat/windough-0590 (PR #99)
+- Type: patch (a new tool under tools/studio/; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The studio is a Python tool and was not executed in this session. Its syntax was checked
+with `python3 -m py_compile`. The first real run happened on the user's PC, where it reached the Manager stage
+and then hit Gemini 503 "high demand" errors. The fallback moved the stage to Anthropic. That run wrote no files
+to the project.
+
+### Added / Changed / Fixed / Removed
+- Added `tools/studio/nightshift_studio.py`. Roles and order are unchanged: Manager, Designer, Programmer, Reviewer.
+  If a provider fails, the next ranked provider takes over the same role.
+- The studio reads AGENTS.md, STABILISATION.md, the first 40,000 characters of HANDOFF.md, docs/roadmap.json and the
+  newest changelog entry before it starts.
+- It refuses to write art/, .git/ or paths outside scripts/, scenes/, docs/, tools/, CHANGELOG.md and project.godot.
+  It skips the hot files (bench_view.gd, tool_rig.gd, game_state.gd) for the owner rule in AGENTS.md rule 5.
+- It bumps the patch version (or the minor version if the changelog entry says Type: minor), writes the changelog
+  entry with the model's signature, and updates `about.main` in docs/roadmap.json.
+- It opens a draft pull request and never merges.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/nightshift_studio.py` | A | The night-shift runner |
+| `project.godot` | M | Version 0.59.3 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.3 |
+| `DEVELOPMENT.md` | M | File map row for the studio |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/nightshift_studio.py`: syntax OK.
+- `python3 -I tools/check_project.py`: result recorded in the PR.
+- Not run: Godot, the studio end to end, the GitHub Actions suites (they run on the PR).
+
+### Next action
+Review the studio code, then run it on a copy of the project first. Set `GEMINI_API_KEY`, `OPENAI_API_KEY` and
+`ANTHROPIC_API_KEY` in `.env`. Leave `daily_directives.txt` empty to use the roadmap's next task.
+
 ## 0.59.2 - 2026-11-28 - The first day from the notebook: counter top, arms, front-view stock room, bench steps, manual, B85
 - Author: Claude (Opus 5.5, model id claude-opus-5-5) in a Claude Code session.
 - Based on: PR #101 / 0.59.1 (laptops, branch feat/laptops-0591), stacked on it: merge #99, then #101, then this.

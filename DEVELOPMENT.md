@@ -117,6 +117,7 @@ Update this table whenever files change. The checker fails if a file is missing 
 | `tools/test_dialogue.gd` | test | 0.58.9: the dialogue box and customers talking first at the counter |
 | `tools/test_laptops.gd` | test | 0.59.1 (D185): laptops: shape, dusty spots and heat, locked parts, Mara's laptop on the counter and both benches, generated laptops, storage piles up to three high |
 | `tools/test_day1.gd` | test | 0.59.2 (D186): the first day: B85 till badge, counter top and arms, 8 x 6 backpack, pile damage, the bench's lift/unscrew/panel steps, the thermal manual, the customer slide, the backpack's edge slide, the approved laptop art hashes |
+| `tools/studio/nightshift_studio.py` | tool | 0.59.3: Night Shift studio runner (Python, CrewAI): reads AGENTS.md, HANDOFF.md, roadmap.json and the newest changelog entry, runs Manager, Designer, Programmer and Reviewer with provider fallback, applies the file blocks, and opens a draft PR. Never merges; does not run Godot |
 | `scripts/view/bench_case.gd` | view | 0.59.2 (D186): the repair bench before work: lift the PC onto the mat, click its screws out, lift the side panel / bottom cover off; saves `case_state` |
 | `scripts/ui/bench_manual.gd` | ui | 0.59.2 (D186): the thermal paste manual: a movable booklet, one page per step, follows the step you are on |
 | `tools/art_batch_f/day1.py` | tool | 0.59.2 (D186): day-1 art drafts (linoleum floor, stock room wall and rack, front-view PCs, side panels, laptop cover) and review mocks; `--runtime` writes the files only after approval |
