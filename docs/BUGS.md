@@ -123,6 +123,7 @@ not a structural review or a fix. Full current-state evidence: [REVIEW_CONSOLIDA
 | B85 | Verified | Low | Counter / Phone | after buying fake reviews on the phone, the till on the counter's top bar kept showing the old cash until the room was left and entered again | 0.59.2 | Automated: Day 1 suite, GitHub Actions run 46160895420 (commit 44d90e0, 45 suites / 2,761 checks, 0 failures) |
 | B86 | Verified | Low | Dialogue / Intake | Mara's rewritten complaint no longer said "overheats", the word the intake slip check (and the player's first clue) uses | 0.59.2 | Automated: First customer suite, GitHub Actions run 46160895420 (commit 44d90e0, 45 suites / 2,761 checks, 0 failures) |
 | B87 | Verified | Low | Counter presentation / Test harness | a customer's slide-in drifted the portrait's width (240.0001) and was read mid-slide by the counter art suite; a second customer arriving mid-slide could also fight the first slide's tween | 0.59.2 | Automated: Counter art suite, GitHub Actions run 46160895420 (commit 44d90e0, 45 suites / 2,761 checks, 0 failures) |
+| B88 | Verified | Low | Counter presentation | while a customer slid in, the portrait's width still read back a hair over 240 px at a fractional x, so the First customer suite's exact 2x check failed when it happened to look mid-slide | 0.59.3 | Automated: First customer suite, GitHub Actions run 46198401378 (commit 8e2a1b6, 45 suites / 2,761 checks, 0 failures) |
 
 ## Known limitations and design debt (not closed bugs)
 
@@ -1216,3 +1217,13 @@ then-current design wording do not override the current status, D150 or the late
 - Reproduction: commit `e968029`, run tools/test_counter_art.gd.
 - Expected / actual: the portrait ends at the shared anchor / it is read while still sliding.
 - Regression / evidence: the counter art suite waits for the slide before checking the anchor; `counter_room._slide_in` stops a slide still running and sets the whole rectangle on each step (position and the unchanged size), so the width never drifts; both suites print the rectangles if the check fails. Automated: GitHub Actions run 46160895420 (commit 44d90e0, 45 suites / 2,761 checks, 0 failures).
+
+### B88 — the sliding customer's width still drifted at fractional x
+
+- Found: GitHub Actions run https://github.com/123rearearcode/nighshift_real/actions/runs/46198162618 on PR #103 (after merging main), 29 November 2026: "FAIL: she is shown at exactly 2x with her waist on the counter top, pixels kept sharp ((240.0, 344.0) at (453.8059, 144.0), filter 1)" (First customer suite). The same suite had passed on #102's final run; it depends on the frame the check lands on.
+- Reported by: CI; diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: 0.59.3, before merge.
+- Root cause: B87's fix set the size again on each step, but a Control stores its right edge as x + width; at a fractional x (453.8059) the width read back is off by a rounding error (printed as 240.0, not equal to 240). Only exact checks notice; nothing visible.
+- Reproduction: main `a9b7eb0`, run tools/test_first_customer.gd until the check lands mid-slide.
+- Expected / actual: exactly 240 x 344 / 240.0000x x 344.
+- Regression / evidence: the slide moves by whole pixels (`roundf`), as pixel art should, so x + width is exact at every step. Automated: GitHub Actions run 46198401378 (commit 8e2a1b6, 45 suites / 2,761 checks, 0 failures).
