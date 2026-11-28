@@ -1,6 +1,6 @@
 # Windough 98 on NightBoot USB
 
-The customer PC's screen on the diagnostic monitor (0.59.0, D182): pixel art at 423 x 258, drawn at exactly 2x
+The customer PC's screen on the diagnostic monitor (0.59.0, D187): pixel art at 423 x 258, drawn at exactly 2x
 inside the monitor bezel by `scripts/night/windough.gd`.
 
 - `bios.png`: the Nightshift BIOS (nothing about the parts; the user: "make sure the info of the bios doesnt give
