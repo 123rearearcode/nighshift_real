@@ -1,5 +1,8 @@
 # Part tests — brief for Codex (0.58.0, D162)
 
+> **Dropped, 28 November 2026 (D187).** The user: "i wont be doing the parts thing anymore". The 0.59.0 slot is
+> now the Windough 98 desktop on NightBoot USB (Claude). This brief is kept for history; do not build it.
+
 ## Retired brief — 0.58.11 / 28 November 2026 (D182–D184)
 
 **Cancelled by the user:** the six dedicated part-testing minigames below are no longer planned.

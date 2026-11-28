@@ -869,44 +869,6 @@ appear yet but his PC is in storage)", with a crypto miner (answer: "Crypto mine
 in storage as a third ticket with the 0.58.0 miner; he does not come to the counter. Recorded by Claude
 (Opus 5.5, model id claude-opus-5-5).
 
-### D181 — Customers talk: dialogue that unrolls (user, 27 November 2026)
-
-"when a customer comes in, you should be able to click/space for dialogue to unroll. so dialogue needs to be work
-in that way, as the game will be story driven anyhow." A shared dialogue box (`scripts/ui/dialogue_box.gd`) types
-each line out; a click anywhere below the top bar, Space or Enter finishes the line, the next goes on; after the
-last line it closes. Lines can name their speaker, for later scenes. At the counter every customer who walks in
-speaks first (greeting, the problem in their words, what they use the PC for, their timing; a collection says
-how it went) and the ticket slip with Accept follows. Spoken lines never reveal hidden faults or money. Mara's and
-Relu's greeting and timing lines are placeholders for the user's story. Recorded by Claude (Opus 5.5, model id
-claude-opus-5-5).
-
-### D180 — All four counter walls, bought at the store (user, 27 November 2026)
-
-On the wall drafts: "i kinda f with all of them. Later on in the game, you can change wallpaper, so you start w
-the second one but all should be included", and (answering) the finishes are bought at the store; once bought,
-the player can switch back and forth for free. The shop starts with B (two-tone oil paint); A (cream tiles), C
-(pine and 70s wallpaper), D (blue plaster) and the old teal tiles are sold at the store (prices are proposals:
-$60, $80, $40, $20). New games start with B again. Recorded by Claude (Opus 5.5, model id claude-opus-5-5).
-
-### D179 — The repair bench on the user's desk painting (user, 27 November 2026)
-
-"can you integrate this into the game for the repair bench? Maybe pixelate the mat a bit more." The user
-supplied a desk painting. Choices (asked with drafts): layout A (the mat under the PC and the service tray,
-the controls on the dark tool-tray material), the mat pixelated in 4-pixel blocks, the wood lightly (2). The
-final file was approved: "Approve, put it in" (hash in `art/bench/background/manifest.json`). With the picture
-the service tray is the mat itself (outline and label only). Recorded by Claude (Opus 5.5, model id
-claude-opus-5-5).
-
-### D178 — The name of the place on its wall (user, 27 November 2026)
-
-"I liked how there used to be the name of the place on the wall, I want that as a feature." Rooms show their
-name on an enamelled plate on the wall (`wall_sign` / `wall_sign_rect` on the room scene): THE COUNTER above
-the customer's head, THE WORKSHOP, and outside the shop's name on its front (NIGHTSHIFT · PC REPAIR). Where
-the plate says the room's name, the small title at the top is hidden. Also: the termopan drafts (D174) were
-approved ("aight go on with the PVC") and installed; the user asked for alternatives to the tiles (four
-drafts, pending). Recorded by Claude (Opus 5.5, model id claude-opus-5-5).
-
-
 ### D182 — Meaningful minigames and the fight against “the system” (user, 28 November 2026)
 
 The user clarified that minigames must not exist just to add minigames. Their purpose and interaction
@@ -947,3 +909,53 @@ those belong to Claude's delivery and the user's review. The replacement does no
 approve the separate GPU artifacting idea or move later forecast release dates forward.
 
 Signed: Codex (GPT-6, model id not exposed by this session), ChatGPT Work.
+
+### D187 — No per-part tests; the PC boots Windough 98 from NightBoot USB (user, 28 November 2026)
+
+Numbered D182 on PR #99; renumbered D187 when it merged, because #98 (0.58.11) had already used D182 to D184.
+
+"So I decided together w chat that i wont be doing the parts thing anymore. i want you to replace that with
+working on the PC desktop boot screen. It has to look somewhat like a goofy windows. We will have it booted in our
+own boot tool." The per-part tests (D162, PART_TESTS_DESIGN.md) are dropped; the 0.59.0 slot is this, owned by
+Claude. Picked names: "Windough 98" (Begin button, a dough-ball logo) and "NightBoot USB". On the drafts: "make
+sure the info of the bios doesnt give anything away" (the BIOS shows nothing about the parts; a PC that does not
+start only shows NO SIGNAL); revision 2 approved: "approved, create PR". The shop's apps are desktop icons that
+open in windows; their rules, night minutes and Findings are unchanged; Begin has Programs, a readme.txt from the
+last technician (placeholder story hook), and Shut Down. Recorded by Claude (Opus 5.5, model id claude-opus-5-5).
+
+### D181 — Customers talk: dialogue that unrolls (user, 27 November 2026)
+
+"when a customer comes in, you should be able to click/space for dialogue to unroll. so dialogue needs to be work
+in that way, as the game will be story driven anyhow." A shared dialogue box (`scripts/ui/dialogue_box.gd`) types
+each line out; a click anywhere below the top bar, Space or Enter finishes the line, the next goes on; after the
+last line it closes. Lines can name their speaker, for later scenes. At the counter every customer who walks in
+speaks first (greeting, the problem in their words, what they use the PC for, their timing; a collection says
+how it went) and the ticket slip with Accept follows. Spoken lines never reveal hidden faults or money. Mara's and
+Relu's greeting and timing lines are placeholders for the user's story. Recorded by Claude (Opus 5.5, model id
+claude-opus-5-5).
+
+### D180 — All four counter walls, bought at the store (user, 27 November 2026)
+
+On the wall drafts: "i kinda f with all of them. Later on in the game, you can change wallpaper, so you start w
+the second one but all should be included", and (answering) the finishes are bought at the store; once bought,
+the player can switch back and forth for free. The shop starts with B (two-tone oil paint); A (cream tiles), C
+(pine and 70s wallpaper), D (blue plaster) and the old teal tiles are sold at the store (prices are proposals:
+$60, $80, $40, $20). New games start with B again. Recorded by Claude (Opus 5.5, model id claude-opus-5-5).
+
+### D179 — The repair bench on the user's desk painting (user, 27 November 2026)
+
+"can you integrate this into the game for the repair bench? Maybe pixelate the mat a bit more." The user
+supplied a desk painting. Choices (asked with drafts): layout A (the mat under the PC and the service tray,
+the controls on the dark tool-tray material), the mat pixelated in 4-pixel blocks, the wood lightly (2). The
+final file was approved: "Approve, put it in" (hash in `art/bench/background/manifest.json`). With the picture
+the service tray is the mat itself (outline and label only). Recorded by Claude (Opus 5.5, model id
+claude-opus-5-5).
+
+### D178 — The name of the place on its wall (user, 27 November 2026)
+
+"I liked how there used to be the name of the place on the wall, I want that as a feature." Rooms show their
+name on an enamelled plate on the wall (`wall_sign` / `wall_sign_rect` on the room scene): THE COUNTER above
+the customer's head, THE WORKSHOP, and outside the shop's name on its front (NIGHTSHIFT · PC REPAIR). Where
+the plate says the room's name, the small title at the top is hidden. Also: the termopan drafts (D174) were
+approved ("aight go on with the PVC") and installed; the user asked for alternatives to the tiles (four
+drafts, pending). Recorded by Claude (Opus 5.5, model id claude-opus-5-5).
