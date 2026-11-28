@@ -6,6 +6,10 @@
 
 0.59.0: the customer's PC boots on the diagnostic monitor. Switch it on: the BIOS, the shop's NightBoot USB stick (a boot menu counting down), then Windough 98, a goofy Windows. The shop's apps are desktop icons (double click to open them in a window); Begin has Programs, a readme from the last technician and Shut Down. A PC that will not start just shows NO SIGNAL.
 
+0.58.11 records the core philosophy for meaningful, thematic interactions, retires the six-part
+minigame plan and updates the reference roadmap. Claude owns the replacement monitor desktop work;
+GPU artifacting remains a possible future symptom. This is a documentation update; gameplay is unchanged.
+
 0.58.10 keeps the counter’s approved art cached between room visits (B74). This is PR #97, stacked after PR #96 (0.58.9); merge #96 first. The first visit still loads the art once. See [counter loading evidence](docs/COUNTER_LOADING.md).
 
 0.58.9: customers talk when they come in (click or Space unrolls each line, then the ticket slip); the counter starts with the two-tone oil paint, and the other walls (cream tiles, pine and 70s wallpaper, blue plaster, the old teal tiles) are sold at the store; the vacuum switch no longer shows while you mount the cooler.
