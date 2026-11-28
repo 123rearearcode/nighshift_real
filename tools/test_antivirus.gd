@@ -19,7 +19,7 @@ func press(button: Button) -> void:
         await process_frame
     await process_frame
 
-# 0.59.0 (D182): the monitor's apps are buttons in Windough 98 windows; click them where they are drawn.
+# 0.59.0 (D187): the monitor's apps are buttons in Windough 98 windows; click them where they are drawn.
 func press_at(at: Vector2) -> void:
     for down: bool in [true,false]:
         var event := InputEventMouseButton.new()

@@ -14,7 +14,7 @@ const StressLab = preload("res://scripts/rules/stress_lab.gd")
 const Findings = preload("res://scripts/rules/findings.gd")
 const AntivirusRound = preload("res://scripts/rules/antivirus_round.gd")
 const AntivirusPanel = preload("res://scripts/night/antivirus_panel.gd")
-const Windough = preload("res://scripts/night/windough.gd")   # 0.59.0 (D182): the PC's screen: BIOS, NightBoot, Windough 98
+const Windough = preload("res://scripts/night/windough.gd")   # 0.59.0 (D187): the PC's screen: BIOS, NightBoot, Windough 98
 var windough: Control
 var antivirus_panel: Panel
 var antivirus_ticket: String = ""
@@ -122,7 +122,7 @@ func _ready() -> void:
     client_text = "%s\n%s\n\nUses: %s\nRequested: %s\nCollection request: %s"%[GameState.job["customer"],GameState.job["complaint"],who.get("uses","See ticket"),", ".join(targets) if not targets.is_empty() else "Working PC",who.get("patience","Not set")]
     cash_label = _label("",Vector2(982,610),Vector2(264,36),18)
     message = _label("Game tests take %d night minutes, the Stress lab %d. Results go into Findings. Reports only: no completion or payment."%[Clock.GAME_TEST_MINUTES,Clock.LONG_STRESS_MINUTES],Vector2(32,670),Vector2(1216,36),16)
-    # 0.59.0 (D182): the apps now live on the Windough 98 desktop. Their buttons stay here as the one place the
+    # 0.59.0 (D187): the apps now live on the Windough 98 desktop. Their buttons stay here as the one place the
     # rules run (Windough draws them in its windows and presses them); the old flat panel is hidden.
     for hidden: Button in app_buttons: hidden.visible = false
     status_label.visible = false
@@ -237,7 +237,7 @@ func _power() -> void:
     busy_left = 0.0   # switching the power cancels a running test; no night time is spent
     busy_done = Callable()
     GameState.set_pc_powered(not _powered())
-    # 0.59.0 (D182): switching on boots the PC on the monitor. If it does not start, the screen stays at NO SIGNAL
+    # 0.59.0 (D187): switching on boots the PC on the monitor. If it does not start, the screen stays at NO SIGNAL
     # and what you can see and hear is written down, exactly as Boot check would.
     var start: Dictionary = Checks.boot(GameState.job) if _powered() else {}
     if _powered() and not bool(start.get("ok", false)): _measured("Boot check: " + str(start["message"]))
