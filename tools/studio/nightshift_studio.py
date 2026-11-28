@@ -19,6 +19,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from crewai import Agent, Task, Crew, Process, LLM
+from crewai.tools import tool
 
 # ---------------------------------------------------------------------------
 # 0. Locations and environment
@@ -125,6 +126,101 @@ CHANGELOG_RE = re.compile(r"^CHANGELOG ENTRY\n(.*?)^END CHANGELOG ENTRY", re.M |
 ROADMAP_RE = re.compile(r"^ROADMAP (\S+) (\S+)[ \t]*$", re.M)
 VERSION_HEADING_RE = re.compile(r"^## \d+\.\d+\.\d+ ", re.M)
 
+# ---------------------------------------------------------------------------
+# Repo access: read-only tools for every agent, limited to the project folder
+# ---------------------------------------------------------------------------
+TEXT_EXTENSIONS = (".gd", ".tscn", ".tres", ".godot", ".md", ".json", ".py", ".txt", ".cfg", ".yml", ".yaml")
+SKIP_PARTS = {".git", ".godot", "__pycache__", "venv", "art"}  # art is binary and approval-gated
+MAX_LINES_PER_READ = 400
+MAX_FILES_LISTED = 500
+MAX_SEARCH_HITS = 80
+
+
+def _project_path(rel):
+    rel = (rel or "").strip().replace("\\", "/").lstrip("/")
+    root = PROJECT_ROOT.resolve()
+    target = (root / rel).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError("that path is outside the project")
+    if set(target.relative_to(root).parts) & SKIP_PARTS:
+        raise ValueError("that folder is not readable by the studio")
+    return target
+
+
+def _walk_text_files(folder):
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_PARTS)
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if path.suffix.lower() in TEXT_EXTENSIONS:
+                yield path
+
+
+@tool("list_project_files")
+def list_project_files(folder: str = "") -> str:
+    """List the text files in a folder of the Nightshift project, for example 'scripts' or 'docs'. Leave folder empty for the whole project. Use this before you read or edit anything."""
+    try:
+        base = _project_path(folder)
+    except ValueError as exc:
+        return f"Refused: {exc}"
+    if not base.is_dir():
+        return f"Not a folder: {folder or '.'}"
+    root = PROJECT_ROOT.resolve()
+    rows = []
+    for path in _walk_text_files(base):
+        rows.append(path.relative_to(root).as_posix())
+        if len(rows) >= MAX_FILES_LISTED:
+            rows.append(f"(stopped at {MAX_FILES_LISTED} files)")
+            break
+    return "\n".join(rows) or "(no text files here)"
+
+
+@tool("read_project_file")
+def read_project_file(path: str, start_line: int = 1, max_lines: int = 200) -> str:
+    """Read a text file of the Nightshift project with line numbers. Long files are paged: use start_line and max_lines (at most 400) to read the rest."""
+    try:
+        target = _project_path(path)
+    except ValueError as exc:
+        return f"Refused: {exc}"
+    if not target.is_file() or target.suffix.lower() not in TEXT_EXTENSIONS:
+        return f"Not a readable text file: {path}"
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    start = max(1, int(start_line))
+    count = max(1, min(int(max_lines), MAX_LINES_PER_READ))
+    chunk = lines[start - 1:start - 1 + count]
+    if not chunk:
+        return f"Past the end of {path} ({len(lines)} lines)."
+    body = "\n".join(f"{number}: {text}" for number, text in enumerate(chunk, start))
+    return f"{body}\n(lines {start}-{start + len(chunk) - 1} of {len(lines)} in {path})"
+
+
+@tool("search_project")
+def search_project(text: str, folder: str = "") -> str:
+    """Search the text files of the Nightshift project, or one folder of it, for a word or phrase (case-insensitive). Returns file, line number and the matching line."""
+    needle = (text or "").strip().lower()
+    if not needle:
+        return "Give a word or phrase to search for."
+    try:
+        base = _project_path(folder)
+    except ValueError as exc:
+        return f"Refused: {exc}"
+    root = PROJECT_ROOT.resolve()
+    hits = []
+    for path in _walk_text_files(base):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for number, line in enumerate(lines, 1):
+            if needle in line.lower():
+                hits.append(f"{path.relative_to(root).as_posix()}:{number}: {line.strip()[:200]}")
+                if len(hits) >= MAX_SEARCH_HITS:
+                    return "\n".join(hits) + f"\n(stopped at {MAX_SEARCH_HITS} matches)"
+    return "\n".join(hits) or "(no matches)"
+
+
+READ_TOOLS = [list_project_files, read_project_file, search_project]
+
 PROVIDER_USED = {}  # role -> "provider (model id)", recorded for the PR signature
 _llm_cache = {}
 
@@ -164,6 +260,7 @@ def run_stage(stage, description, expected_output, inputs):
                     verbose=True,
                     allow_delegation=False,
                     llm=llm,
+                    tools=READ_TOOLS,
                 )
                 task = Task(description=description, expected_output=expected_output, agent=agent)
                 crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=True)
@@ -372,7 +469,9 @@ def main():
     brief = run_stage(
         "manager",
         description=(
-            "You are the Studio Manager. Read the project context and the directive. Choose the single "
+            "You are the Studio Manager. Read the project context and the directive. Before you choose, check "
+            "the repo with your tools: list the project files, read the roadmap's 'next' tasks, and search for "
+            "any script the directive touches. Never guess what a file contains. Name the files you read. Choose the single "
             "task marked 'next' in docs/roadmap.json that best fits the directive. Write a three-point "
             "technical brief that names its task id. Do not choose work reserved for another agent. "
             "Do not build anything in docs/DESIGN_PROPOSALS.md unless the directive asks for it.\n\n"
@@ -386,7 +485,8 @@ def main():
     design = run_stage(
         "designer",
         description=(
-            "You are the Game Designer. Refine the brief with the timings, values and checks its roadmap "
+            "You are the Game Designer. Before you refine, read the scripts and docs the chosen task touches, "
+            "using your tools, and name them. Refine the brief with the timings, values and checks its roadmap "
             "task needs. Do not invent new mechanics. Where the roadmap or the user has not decided a design "
             "point, write it as a question instead of deciding it. Design is Codex's area under docs/WORK_PLAN.md.\n\n"
             "BRIEF:\n{brief}\n\nPROJECT CONTEXT:\n{context}"
@@ -399,7 +499,9 @@ def main():
     code_output = run_stage(
         "programmer",
         description=(
-            "You are the Lead Programmer. Implement the refined brief in the Godot project. Work only on the "
+            "You are the Lead Programmer. Before you write, read every file you will change in full, using your "
+            "tools (page long files with start_line). Your FILE block must contain the complete updated file, and "
+            "you must not change lines you did not read. Implement the refined brief in the Godot project. Work only on the "
             "chosen roadmap task. Follow the output format below exactly.\n\n"
             "OUTPUT FORMAT:\n{protocol}\n\nREFINED BRIEF:\n{design}\n\nPROJECT CONTEXT:\n{context}"
         ),
@@ -411,7 +513,8 @@ def main():
     review = run_stage(
         "reviewer",
         description=(
-            "You are the Lead Reviewer. Review the programmer output against the brief, the roadmap task and "
+            "You are the Lead Reviewer. Use your tools to read each original file the programmer changed, and check "
+            "the output against what is really there. Review the programmer output against the brief, the roadmap task and "
             "AGENTS.md. Find real defects and rule breaks: a missing changelog entry, unsigned work, claims that "
             "code was tested, edits to art or hot files. Start your answer with APPROVE or REVISE.\n\n"
             "BRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}\n\nPROJECT CONTEXT:\n{context}"

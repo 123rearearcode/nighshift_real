@@ -142,6 +142,37 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.4 - 2026-11-29 - Studio agents read the repo before they start
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.3 (d07019b)
+- Type: patch (a tool change inside tools/studio/; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The studio is a Python tool. The new repo tools were tested directly against this repository with CrewAI stubbed out. The full studio was not run end to end.
+
+### Added / Changed / Fixed / Removed
+- Every agent (Manager, Designer, Programmer, Reviewer) gets three read-only repo tools before it starts: list project files, read a file with line numbers (paged), and search the text files.
+- The tools stay inside the project folder. They refuse `.git/`, `.godot/`, `venv/` and `art/`, and they refuse paths outside the project.
+- The Manager, Designer and Reviewer are told to check the repo with those tools before they answer. The Programmer must read each file it changes in full, and its FILE block must hold the complete updated file.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/nightshift_studio.py` | M | Read-only repo tools and the instructions that use them |
+| `project.godot` | M | Version 0.59.4 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.4 |
+| `README.md` | M | Title shows v0.59.4 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/nightshift_studio.py`: OK.
+- Tool tests against the real repo: list, read, paged read, search, and refusals for `.git/`, `art/` and `../`.
+- `python3 -I tools/check_project.py`: 0 problems. `python3 -I tools/check_bug_register.py`: 0 problems. `python3 -B tools/test_bug_register.py`: OK.
+
+### Next action
+Review the tool code. Then run the studio on a copy of the project before you let it open PRs.
+
 ## 0.59.3 - 2026-11-29 - Night Shift studio: the runner that works through the roadmap and opens a draft PR
 
 - Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
