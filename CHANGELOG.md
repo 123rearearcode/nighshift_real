@@ -174,6 +174,7 @@ to the project.
 | `DEVELOPMENT.md` | M | File map row for the studio |
 | `CHANGELOG.md` | M | This entry |
 | `.gitignore` | M | `.env` ignored (added at merge by Claude, Opus 5.5): the studio reads API keys from it, and its clean-tree check would otherwise refuse to run |
+| `scripts/rooms/counter_room.gd`, `docs/BUGS.md` | M | B88 (found by CI on this PR after merging main): the customer slides by whole pixels, so the First customer suite's exact size check cannot catch it mid-pixel |
 
 ### Checks performed
 - `python3 -m py_compile tools/studio/nightshift_studio.py`: syntax OK.
