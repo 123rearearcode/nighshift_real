@@ -142,6 +142,45 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.5 - 2026-11-29 - Night Shift Studio window: current tasks, progress and recent runs
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.4 (45ba15a)
+- Type: patch (a new tool under tools/studio/; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The window was not opened: Tkinter is not installed in the build sandbox. The log parser and the
+run-history reader were tested with sample studio output and a temporary runs folder. The window has not been seen on the user's PC.
+
+### Added / Changed / Fixed / Removed
+- Added `tools/studio/studio_app.py`, a desktop window (standard Python Tkinter, no new packages). It starts
+  `nightshift_studio.py` as a separate process and reads its log, so the studio itself is unchanged.
+- The window shows the four roles with their state (waiting, working, switching provider, done, failed) and the
+  provider doing each; the current task from the Manager's brief; progress; elapsed time; the activity log.
+- Recent accomplishments: the last 15 run folders with the reviewer's verdict, the task, and the pull request link.
+  Double-click a run to open its PR, or its folder if it has none. Each finished run writes `studio_app_result.txt`.
+- Stop sends a terminate signal to the studio process.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_app.py` | A | The Night Shift Studio window |
+| `project.godot` | M | Version 0.59.5 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.5 |
+| `README.md` | M | Title shows v0.59.5 |
+| `DEVELOPMENT.md` | M | File map row for the window |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/studio_app.py`: OK.
+- Log parser checked against sample studio lines (trying, failed, done, run folder, PR, complete).
+- Run-history reader checked against a temporary runs folder.
+- `python3 -I tools/check_project.py`, `python3 -I tools/check_bug_register.py`, `python3 -B tools/test_bug_register.py`: see the PR.
+- Not run: the window itself, Godot, the studio end to end.
+
+### Next action
+Open `python tools\studio\studio_app.py` on the PC and check the window opens and reads a test run.
+
 ## 0.59.4 - 2026-11-29 - Studio agents read the repo before they start
 
 - Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
