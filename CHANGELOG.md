@@ -142,6 +142,51 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.7 - 2026-11-29 - Night Shift dashboard: on/off switches, live progress, step log
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: studio/full-team (0.59.6, PR #106, not yet merged)
+- Type: minor (new dashboard tool and studio switches; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The dashboard server was started in the build sandbox and its API was tested with a sample run folder:
+state, role switches, output files, path refusal, and an unknown-role refusal. The browser page was checked for JavaScript
+syntax only; it has not been seen in a browser. The studio's start and stop were not run with the AI library installed.
+
+### Added / Changed / Fixed / Removed
+- Added `tools/studio/studio_dashboard.py`, a local web page at 127.0.0.1:8765 (standard library only). It shows:
+  - Whole project: roadmap items done of total, each phase with progress, and the next open items of the phase in progress.
+  - The ten roles, each with an On/Off switch, a status (DONE, WORKING, WAITING, TROUBLE, OFF, SKIPPED, STOPPED), the
+    models in order, the latest message from that role, and its output on demand.
+  - Activity: the step log, filterable by role, and the raw studio console for errors.
+  - Recent runs: boss verdict, whether the run finished, and the pull request link.
+  - Start and Stop buttons for the studio.
+- Changed `tools/studio/nightshift_studio.py`:
+  - Reads `studio_config.json` before every role, so a switch takes effect at the next role that starts. A role switched off
+    is skipped and its output says so; the next roles still run.
+  - Writes every step message to `00_steps.txt` in the run folder, so provider failures are kept, not only shown in the console.
+- Bumped `project.godot` to 0.59.7 and `docs/roadmap.json` `about.main` to 0.59.7.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_dashboard.py` | A | Local dashboard: switches, progress, activity, runs |
+| `tools/studio/nightshift_studio.py` | M | Role switches read from config; step log written to the run folder |
+| `project.godot` | M | Version 0.59.7 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.7 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on both studio files: OK.
+- Dashboard endpoints tested with a sample run folder: state, toggle (config written), output file, path refusal, unknown role: OK.
+- Dashboard page JavaScript: `node --check`: OK. Not seen in a browser.
+- Not done: live model calls, Godot run, merge.
+
+### Open decisions
+- The dashboard stops the studio run it started if its own window is closed. Other ways of stopping are not handled yet.
+- Token counts per provider are not recorded; the dashboard shows which provider was used, not what it cost.
+
+
 ## 0.59.6 - 2026-11-29 - Night Shift studio: full ten-role team
 
 - Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
