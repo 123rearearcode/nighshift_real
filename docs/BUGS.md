@@ -119,6 +119,7 @@ not a structural review or a fix. Full current-state evidence: [REVIEW_CONSOLIDA
 | B81 | Open | Medium | Counter / Cable box | With the cable box standing at the counter, its click spot lies over the slip's "Next customer" (and "Restore this morning's backup") button and takes the click | — | Not verified; found by reading the code (checker, main a9f576b) |
 | B82 | Open | Low | Counter / Dialogue | The customer dialogue's click-blocker is added before the Backpack button and cable box spot, so both (and the B key) still open over a conversation | — | Not verified; found by reading the code (checker, main a9f576b) |
 | B83 | Open | Low | Store / Cable box | Buying a cable-box supply saves the lower cash first and ignores whether the cable box write succeeds; a failed write keeps the money spent without the supplies | — | Not verified; found by reading the code (checker, main a9f576b) |
+| B84 | Verified | Medium | Hardware bench / Customer PC | a customer stick in a lying RAM slot (a desktop's slot 3) was restored unturned, so the hardware bench put it in the drawer; saving the bench then took it out of the PC | 0.59.1 | Automated: Laptops suite, GitHub Actions run 46153480834 (commit ecf0e38, 44 suites / 2,714 checks, 0 failures) |
 
 ## Known limitations and design debt (not closed bugs)
 
@@ -1170,3 +1171,14 @@ then-current design wording do not override the current status, D150 or the late
 - Reproduction (expected from the code): make the cable box file unwritable (read-only folder or full disk) and buy a supply at the store.
 - Expected / actual: either both the cash and the supplies change, or neither does and a message says so / the cash is spent and saved, the supplies are lost, and the message reports a purchase.
 - Regression / evidence: none yet; a headless test can inject a failing cable store and check the money is unchanged.
+
+### B84 — a customer's RAM in a lying slot fell into the drawer
+
+- Found: GitHub Actions run https://github.com/123rearearcode/nighshift_real/actions/runs/46152711597 on PR #101, 28 November 2026: the Laptops suite found Mara's laptop memory in the hardware drawer instead of its slot. The same code serves the desktops' third RAM slot.
+- Reported by: CI (new Laptops suite); diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: 0.59.1, before merge.
+- Root cause: `CustomerPC.placements()` restored every customer stick with rotation 0. A RAM stick is 1 x 4 cells; a lying slot (a desktop's `ram_3`, both of a laptop's) is 4 x 1 and only takes it turned (`allowed_rotations: [1]`). `grid_inventory.setup()` then refused the slot and put the stick in the drawer, and the next bench save (`CustomerPC.apply()`) recorded it as out of the PC. On desktops this hit any customer PC with three sticks.
+- Reproduction: a tower job with three RAM sticks, or Mara's laptop at commit `431a3e3`; open the hardware bench.
+- Expected / actual: the stick sits in its slot / it lies in the drawer and the PC is one stick short after saving.
+- Regression / evidence: `CustomerPC.turn_for()` gives each slot's first allowed turn; `tools/test_laptops.gd` checks a desktop's third stick and a laptop's sticks are restored turned, and that the hardware bench shows the laptop's memory in its slot. Automated: GitHub Actions run 46153480834 (commit ecf0e38, 44 suites / 2,714 checks, 0 failures); the Laptops suite passed 40 checks.
+

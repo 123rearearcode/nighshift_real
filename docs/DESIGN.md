@@ -1,5 +1,16 @@
 # Nightshift — Working Design
 
+## Current laptop update — 0.59.1 / 28 November 2026 (D185)
+
+Laptops are a third customer PC form beside tower and compact. CONFIRMED by the user: they take less storage
+space and can lie on top of each other or on desktops (piles at most 3 high, the top one off first); the case and
+motherboard cannot be changed; only memory and the drive can (processor and graphics soldered); they are faster
+to service (less hands-on work); space and airflow constraints matter more; Mara brings one. PROPOSED numbers:
+6 x 4 storage cells, four dusty spots each costing more heat than on a tower (heatsink 26 C, fins 16, fan 12,
+RAM 3) plus +6 C for the case, no 3.5-inch drive, no overclocking, 3 in 10 generated customers bring a laptop
+when their problems suit one. Rules: `scripts/rules/laptop.gd`; layout `PCLayout.laptop()`; spots
+`DustZones._laptop()`; piles `storage_model.gd`. Art awaits approval.
+
 ## Core interaction philosophy — 0.58.11 / 28 November 2026 (D182–D184)
 
 **Confirmed:** minigames serve the shop and its world. The intended vibe is the absurd, sometimes
