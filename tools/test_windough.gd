@@ -1,4 +1,4 @@
-# 0.59.0 (D182): Windough 98 on NightBoot USB, the customer PC's screen on the diagnostic monitor. The user, 28
+# 0.59.0 (D187): Windough 98 on NightBoot USB, the customer PC's screen on the diagnostic monitor. The user, 28
 # November 2026: "the PC desktop boot screen. It has to look somewhat like a goofy windows. We will have it booted
 # in our own boot tool"; on the drafts: "make sure the info of the bios doesnt give anything away"; then "approved".
 # The approved files byte for byte; the boot (BIOS, NightBoot countdown, splash, desktop; clicks and Enter skip); a

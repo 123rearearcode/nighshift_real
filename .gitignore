@@ -2,3 +2,6 @@
 *.translation
 export_presets.cfg
 __pycache__/
+
+# 0.59.3: the studio runner reads API keys from .env; never commit it
+.env

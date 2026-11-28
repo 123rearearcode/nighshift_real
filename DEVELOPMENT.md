@@ -126,8 +126,8 @@ Update this table whenever files change. The checker fails if a file is missing 
 | `tools/art_batch_d/walls.py` | tool | 0.58.5/0.58.9: draws the four wall finishes over the counter shell and the review pictures |
 | `tools/art_batch_d/walls_export.py` | tool | 0.58.9: exports the approved walls as runtime layers and proves they rebuild the drafts |
 | `tools/art_batch_d/flat.py` | tool | helper for walls.py: the flat counter front from the approved Batch A pictures |
-| `scripts/night/windough.gd` | ui | 0.59.0 (D182): the customer PC's screen on the monitor: BIOS, NightBoot USB, Windough 98 desktop, windows, Begin menu |
-| `art/ui/windough/README.md` | docs | 0.59.0 (D182): the approved Windough 98 / NightBoot USB pieces and their approval |
+| `scripts/night/windough.gd` | ui | 0.59.0 (D187): the customer PC's screen on the monitor: BIOS, NightBoot USB, Windough 98 desktop, windows, Begin menu |
+| `art/ui/windough/README.md` | docs | 0.59.0 (D187): the approved Windough 98 / NightBoot USB pieces and their approval |
 | `tools/test_windough.gd` | test | 0.59.0: booting, NO SIGNAL, the desktop, windows running the apps, the Begin menu, Shut Down |
 | `tools/art_batch_e/windough.py` | tool | 0.59.0 drafts: Windough 98 / NightBoot USB pieces and review mockups (Python/PIL) |
 | `tools/art_batch_e/font5x7.py` | tool | 0.59.0: the 5 x 7 pixel font data for the Windough 98 screens |
@@ -152,7 +152,7 @@ Update this table whenever files change. The checker fails if a file is missing 
 | `docs/ANTIVIRUS_0580_VALIDATION.md` | docs | Target-engine checks and exact graphical UI-fixture observations for 0.58.0, with limits |
 | `tools/reproduce_b63.gd` | tooling | Optional disposable cross-new-game recovery observation on a checkout with PR #88; not a required suite |
 | `docs/SCAM_DESIGN_PROPOSAL.md` | docs | Seven accepted scam concepts, excluded C, proposed consequences and phased implementation |
-| `docs/MINIGAME_RULES.md` | docs | Intended dust/paste rules, visible customer promises and completion gates; not current code contract |
+| `docs/MINIGAME_RULES.md` | docs | D182 purpose/theme gate, intended dust/paste rules, visible customer promises and completion gates; not current code contract |
 | `docs/HANDOFF_FOR_CODEX.md` | docs | What changed since Codex's 0.11.0, how the project is run now, what the user will ask |
 | `docs/PERFORMANCE.md` | docs | Measured 0.22.0/0.22.1 comparison, cache/wake contracts and profiling limits |
 | `docs/REVIEW_CONSOLIDATION.md` | docs | 0.57.7 critical consolidation of checker #77/#78 against 0.57.6: B59 matrix, corrected performance claims and proposal dispositions |

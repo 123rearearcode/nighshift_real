@@ -1,4 +1,4 @@
-# 0.59.0 (D182): the customer PC's screen on the diagnostic monitor. The user, 28 November 2026: "the PC desktop
+# 0.59.0 (D187): the customer PC's screen on the diagnostic monitor. The user, 28 November 2026: "the PC desktop
 # boot screen. It has to look somewhat like a goofy windows. We will have it booted in our own boot tool." Picked:
 # "Windough 98" (Begin button, a dough-ball logo) on the shop's "NightBoot USB" stick; the drafts (revision 2,
 # tools/art_batch_e/windough.py) were approved ("approved, create PR"). On revision 1: "make sure the info of the

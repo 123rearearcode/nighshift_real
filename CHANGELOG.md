@@ -37,6 +37,16 @@ the integrating contributor turns them into a numbered entry at merge time.
 
 ## Unreleased
 
+### Scheduled change review — 2026-11-28 (documentation only)
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), in a Claude Code cloud session.
+- Based on: main 0.58.10 (a9f576b); reviewed df5c03f..a9f576b (PRs #84–#97). The integrator assigns the version.
+- Added: B80–B83 to `docs/BUGS.md` (all Open, found by reading the code; Godot was not run): B80 the
+  under-counter drawer saves a stale layout over backpack changes (Medium); B81 the counter cable box spot
+  takes the slip's "Next customer" clicks (Medium); B82 the dialogue does not block the Backpack button or
+  cable box (Low); B83 a failed cable box write keeps supply money spent (Low). B75–B79 are used by open PR #99.
+- Files changed: docs/BUGS.md (M), CHANGELOG.md (M).
+
 ### Scheduled performance review — 2026-11-27 (documentation only)
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), performance reviewer, in a Claude Code cloud session.
@@ -163,6 +173,7 @@ to the project.
 | `docs/roadmap.json` | M | `about.main` set to 0.59.3 |
 | `DEVELOPMENT.md` | M | File map row for the studio |
 | `CHANGELOG.md` | M | This entry |
+| `.gitignore` | M | `.env` ignored (added at merge by Claude, Opus 5.5): the studio reads API keys from it, and its clean-tree check would otherwise refuse to run |
 
 ### Checks performed
 - `python3 -m py_compile tools/studio/nightshift_studio.py`: syntax OK.
@@ -259,7 +270,7 @@ and NOT in the game; laptop revision 1 is approved and installed.
 | `docs/DESIGN.md` | M | The first day; customer archetypes, stories and content limits (later) |
 | `docs/STORAGE.md`, `docs/THERMAL_SERVICE.md`, `docs/TESTING.md` | M | Counter top, arms, front view; bench steps and manual; the new suite |
 | `docs/ART_ASSET_LOG.md` | M | Revision 1 installed; revision 2 and day-1 drafts pending |
-| `docs/roadmap.json` | M | Phase p15, p14 art done, p13 ideas, decisions d28/d29, about.main 0.59.2 |
+| `docs/roadmap.json` | M | Phase p15, p14 art done, p13 ideas, decision cards d31/d32 (d28/d29 before the merge; main used d26/d27), about.main 0.59.2 |
 | `docs/WORK_PLAN.md`, `HANDOFF.md`, `README.md`, `DEVELOPMENT.md`, `project.godot`, `CHANGELOG.md` | M | Claim, handoff, version, file map |
 
 ### Checks performed
@@ -398,7 +409,7 @@ The user reviews the laptop drafts; after approval the exact files are installed
 ## 0.59.0 - 2026-11-28 - Windough 98 on NightBoot USB: the customer PC boots on the monitor
 - Author: Claude (Opus 5.5, model id claude-opus-5-5) in a Claude Code cloud session.
 - Based on: main 0.58.10 (a9f576b). New bug ids B75 to B79 (next B80). The 0.59.0 slot moves from the dropped per-part
-  tests (Codex) to this (D182). 0.60.0 (checker) stays reserved.
+  tests (Codex) to this (D187). 0.60.0 (checker) stays reserved.
 - Type: minor (a new presentation for the diagnostic monitor; approved art).
 
 ### Execution status
@@ -406,9 +417,9 @@ Godot was not run locally. GitHub Actions runs every suite headless on Godot 4.7
 performed. The look was checked on the approved draft images; nobody has seen it running in game yet.
 
 ### Added / Changed / Fixed / Removed
-- **The per-part tests are dropped (D182; user: "i wont be doing the parts thing anymore").** PART_TESTS_DESIGN.md
+- **The per-part tests are dropped (D187; user: "i wont be doing the parts thing anymore").** PART_TESTS_DESIGN.md
   is marked dropped; the roadmap moves its tasks to Unscheduled; WORK_PLAN frees the 0.59.0 reservation.
-- **Windough 98 on NightBoot USB (D182; "It has to look somewhat like a goofy windows. We will have it booted in
+- **Windough 98 on NightBoot USB (D187; "It has to look somewhat like a goofy windows. We will have it booted in
   our own boot tool"; drafts approved: "approved, create PR").** `scripts/night/windough.gd` draws the customer
   PC's screen inside the monitor bezel (pixel art at 2x, a faint CRT scanline):
   - switching on: the BIOS (nothing about the parts, as the user asked) -> the NightBoot USB menu counting down
@@ -442,7 +453,7 @@ performed. The look was checked on the approved draft images; nobody has seen it
 | `tools/test_antivirus.gd` | M | Clicks Scan and Remove threat in the Task Manajer window |
 | `.github/workflows/tests.yml` | M | Windough suite |
 | `docs/BUGS.md` | M | B75 to B79 |
-| `docs/DECISIONS.md` (D182), `docs/PART_TESTS_DESIGN.md`, `docs/ART_ASSET_LOG.md`, `docs/WORK_PLAN.md`, `docs/roadmap.json` | M | Records |
+| `docs/DECISIONS.md` (D187), `docs/PART_TESTS_DESIGN.md`, `docs/ART_ASSET_LOG.md`, `docs/WORK_PLAN.md`, `docs/roadmap.json` | M | Records |
 | `DEVELOPMENT.md`, `HANDOFF.md`, `README.md`, `project.godot` | M | File map, handoff, version 0.59.0 |
 | `CHANGELOG.md` | M | This entry |
 
@@ -459,6 +470,66 @@ performed. The look was checked on the approved draft images; nobody has seen it
 
 ### Next action
 Merge; switch a customer PC on at the monitor and try the desktop.
+
+## 0.58.11 - 2026-11-28 - Meaningful interactions and the replacement monitor step
+- Author: Codex (GPT-6, model id not exposed by this session) in ChatGPT Work.
+- Based on: merged main 0.58.10 / a9f576b0c839ab2224d8936494135b944eae0e0b.
+- Type: patch (design, scope, reference-timeline and version metadata only).
+
+### Execution status
+No Godot run for this documentation-only revision. Runtime scripts, scenes, artwork, save formats,
+input and CI are unchanged. No GPU effect or monitor desktop implementation is claimed.
+
+### Added / Changed / Fixed / Removed
+- D182: core philosophy for purposeful minigames and the absurd, sometimes funny fight against
+  “the system” in everyday European life; a concrete problem/action/consequence/theme design gate.
+- Cancel the six component-specific test minigames and release their old 0.59.0 reservation.
+  Keep the glass and existing simple functional tests; retain the retired brief and task ids as history.
+- D184: Claude is already creating the monitor desktop feel as the replacement p07 step. Preserve
+  that ownership without inventing features, allocating its version or implementing the work here.
+- D183: GPU artifacting is an unscheduled diagnostic-presentation candidate. Existing fault/report
+  rules are acknowledged; no new effect, minigame or launch commitment is added.
+- Update the core docs and reference timeline together. Later dates remain unchanged forecasts.
+
+### Files changed
+| File | Change | What |
+| --- | --- | --- |
+| `AGENTS.md` | M | Current roadmap states, ownership and latest-user-decision precedence |
+| `CHANGELOG.md` | M | This signed documentation delivery and validation record |
+| `DEVELOPMENT.md` | M | Purpose gate in the minigame document map |
+| `HANDOFF.md` | M | Current scope, Claude ownership, reservations and handoff |
+| `README.md` | M | Version and design-update overview |
+| `project.godot` | M | Version metadata only: 0.58.11 |
+| `docs/PROJECT_BRIEF.md` | M | Core philosophy and current scope |
+| `docs/DESIGN.md` | M | Interaction design gate, retired tests, desktop owner and GPU candidate |
+| `docs/MINIGAME_RULES.md` | M | Permanent purpose/theme gate for future minigames |
+| `docs/PART_TESTS_DESIGN.md` | M | Retired brief banner preserving historical approval |
+| `docs/ROADMAP.md` | M | Current reference-timeline and scope explanation |
+| `docs/DECISIONS.md` | M | D182 philosophy/cancellation, D183 candidate, D184 replacement ownership |
+| `docs/CURRENT_STATE.md` | M | Docs-only status and existing-versus-candidate distinction |
+| `docs/WORK_PLAN.md` | M | Bounded assignment, released reservation and Claude monitor ownership |
+| `docs/roadmap.json` | M | Cancelled task history, replacement milestone, settled decisions and GPU idea |
+
+### Checks performed
+- `python3 -I tools/check_project.py`: passed, 0 problems; five core docs and roadmap version agree.
++- `python3 -I tools/check_bug_register.py`: passed, 0 problems; 12 bug-register tests passed.
++- `python3 -B tools/test_ci_scope.py`: all 9 existing tests passed.
++- Targeted roadmap checks: 81 active items and 7 cancelled history items; ids/refs valid, no retired
++  task active, Claude owns the replacement, GPU symptom is an idea, and all forecast dates are unchanged.
++- Verified the changed-path list and version-only project diff: no runtime, scene, art, tool or CI edit.
++- `git diff --check`: passed. No Godot/gameplay or new graphical effect validation claimed.
+
+### Decisions proposed (not approved)
+GPU artifacting remains a possibility, with presentation, triggers and release placement undecided.
+Desktop details and implementation/version belong to Claude's separate work. No new tuning approved.
+
+### Known issues and open items
+Claude's live editable artifact needs this scope update during its next sync. Historical sections below
+retain old assignments and are superseded by D182–D184. Runtime/campaign issues are unchanged.
+
+### Next action
+Claude continues the monitor desktop work and synchronises its live editable roadmap. User reviews
+this independent documentation PR; the scheduled checker keeps 0.60.0. No hot files claimed by Codex.
 
 ## 0.58.10 - 2026-11-27 - Reuse the counter art between room visits (B74)
 - Author: Codex (GPT-6, model id not exposed by this session) in ChatGPT Work.

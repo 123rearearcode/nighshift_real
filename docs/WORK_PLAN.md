@@ -8,7 +8,7 @@ The user's notebook (D186): "we will then answer everything and create a new PR"
 comment) and `bench_view.gd` (creates the manual and the case overlay, shows the manual on the thermal stage, no
 longer draws the old guide). The case steps live in a separate overlay (`scripts/view/bench_case.gd`) so the
 bench's own input is untouched. `tool_rig.gd` is not touched. This PR used B85 to B87; new bug ids start at B88, decisions at
-D187. Open PRs: #98 (0.58.11 Codex, uses D182–D184: it clashes with #99's D182), #99, #100 (checker), #101.
+D188 (D187 is Windough's, renumbered from D182 when #99 merged after #98), roadmap decision cards at d33.
 Signed: Claude (Opus 5.5, model id claude-opus-5-5).
 
 ## Previous bounded assignment — 0.59.1 laptops, 28 November 2026
@@ -24,10 +24,26 @@ checker's. New bug ids from this PR start at B84. Signed: Claude (Opus 5.5, mode
 ## Current bounded assignment — 0.59.0, 28 November 2026
 
 The user dropped the per-part tests ("i wont be doing the parts thing anymore", decided with ChatGPT) and gave the
-0.59.0 slot to Claude: the Windough 98 desktop on NightBoot USB (D182). **0.59.0 is no longer reserved for Codex.**
+0.59.0 slot to Claude: the Windough 98 desktop on NightBoot USB (D187). **0.59.0 is no longer reserved for Codex.**
 Claude owns `scripts/night/windough.gd` and the monitor's `software_view.gd` presentation; the apps' rules are
 unchanged. No hot file touched. 0.60.0 (checker) stays reserved.
 Signed: Claude (Opus 5.5, model id claude-opus-5-5).
+
+## Current design assignment — 0.58.11, 28 November 2026
+
+Codex owns this documentation/timeline update only: the core philosophy and minigame purpose gate
+(D182), cancellation of the old six-test brief, GPU artifacting as a future diagnostic idea (D183),
+and the user's replacement roadmap step (D184). No runtime, hot-file, artwork or lifecycle ownership
+is claimed. The earlier 0.59.0 reservation for per-part minigames is released and superseded.
+
+**Claude is working on the monitor desktop feel.** The p07 milestone now belongs to that work.
+Its implementation details and version are Claude's to coordinate in its delivery; Codex does not
+build or redesign it here. A future GPU symptom must be coordinated with that owner. Scheduled
+structural review 0.60.0 stays with the Code checker. Earlier assignments below are history where
+they conflict with these latest user decisions. Next: Claude continues its monitor work; the user
+reviews this independent design PR and the proposed symptom remains unscheduled.
+
+Signed: Codex (GPT-6, model id not exposed by this session), ChatGPT Work.
 
 ## Current bounded assignment — 0.58.10, 27 November 2026
 
