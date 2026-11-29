@@ -99,6 +99,10 @@ def say(message):
         pass
 
 
+def _on_exit(reason):
+    say(f"Process exiting: {reason}")
+
+
 def shutdown_dashboard():
     if STUDIO.running():
         STUDIO.stop()
@@ -686,10 +690,16 @@ setInterval(poll, 2000);
 
 
 def watch_page():
-    """Stop the dashboard once the window has been closed, but never while a night shift is running."""
+    """Stop the dashboard once the window has been closed, but never while a night shift is running.
+    Writes a heartbeat to the log every 10 seconds, so a process that is killed leaves a trace of when it died."""
     started = time.time()
+    last_beat = 0.0
     while True:
         time.sleep(5)
+        if time.time() - last_beat >= 10:
+            last_beat = time.time()
+            seen = "never" if LAST_SEEN is None else f"{int(time.time() - LAST_SEEN)}s ago"
+            say(f"heartbeat: page last seen {seen}; night shift running: {STUDIO.running()}")
         if STUDIO.running():
             continue
         if LAST_SEEN is None:
@@ -704,6 +714,8 @@ def watch_page():
 
 
 def main():
+    import atexit
+    atexit.register(_on_exit, "atexit (normal interpreter exit)")
     global SERVER
     try:
         SERVER = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
@@ -727,8 +739,9 @@ def main():
 
     try:
         SERVER.serve_forever()
+        say("Server loop ended normally.")
     except KeyboardInterrupt:
-        pass
+        say("Stopped with Ctrl+C.")
     finally:
         if STUDIO.running():
             STUDIO.stop()
