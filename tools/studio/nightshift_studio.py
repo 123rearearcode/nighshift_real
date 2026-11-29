@@ -1,11 +1,13 @@
-"""Night Shift studio: runs the four-role AI pipeline against the Nightshift Godot project.
+"""Night Shift studio: runs the ten-member AI team against the Nightshift Godot project.
 
 It reads the project's own rules and plan (AGENTS.md, STABILISATION.md, HANDOFF.md,
 docs/roadmap.json, the newest CHANGELOG entry), makes the change on a new branch, and opens a
 DRAFT pull request for human review. It never merges and never pushes to main.
 
-Roles and their order are unchanged: Manager -> Designer -> Programmer -> Reviewer.
-If a provider fails, the next ranked provider takes over the same role.
+The boss picks the task, the team manager plans the work, the planners refine it, the visionary hosts
+meetings and relays what matters, the archivist sends bug reports back to the programmer for fix rounds,
+and the boss reviews everything. Who reports to whom, meetings and fix rounds are set in the dashboard
+(studio_config.json). If a provider fails, the next ranked provider takes over the same step.
 """
 import json
 import os
@@ -13,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -53,36 +56,38 @@ RETRY_DELAY_SECONDS = 20
 NON_RETRYABLE_MARKERS = ("404", "401", "NOT_FOUND", "UNAUTHENTICATED", "PERMISSION_DENIED")
 
 # ---------------------------------------------------------------------------
-# 1. Roles, routes and project guard-rails
 # ---------------------------------------------------------------------------
-ROLE_ROUTES = {
-    "manager":     ["gemini", "anthropic", "openai"],   # team manager: runs how the team works, picks the task
-    "visionary":   ["openai", "gemini", "anthropic"],   # thinks ahead, outside-the-box ideas
-    "designer":    ["openai", "gemini", "anthropic"],   # gameplay designer and balancer
-    "art_director": ["gemini", "openai", "anthropic"],  # art bot: art plan for the task
-    "art_polish":  ["gemini", "anthropic", "openai"],   # art polish and coherence manager
-    "programmer":  ["anthropic", "openai", "gemini"],   # writes the code (Claude)
-    "bug_checker": ["anthropic", "openai", "gemini"],   # finds real bugs
-    "performance": ["openai", "gemini", "anthropic"],   # performance tester: whoever has tokens left
-    "reviewer":    ["anthropic", "openai", "gemini"],   # boss: reviews everything (stronger Claude model)
-    "archivist":   ["anthropic", "gemini", "openai"],   # archivist and antiquarian: run record
-}
+# 1. The team. Defaults live in team_defaults.py; the dashboard saves changes to studio_config.json.
+# ---------------------------------------------------------------------------
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import team_defaults as td  # noqa: E402  (shared with the dashboard)
 
-# Per-role model overrides. The programmer uses a lighter Claude model; the boss uses the main Claude model.
+STUDIO_DIR = RUNS_DIR.parent                          # holds .env, studio_runs and the dashboard files
+CONFIG_PATH = STUDIO_DIR / "studio_config.json"
+MEMORY_DIR = STUDIO_DIR / "studio_memory"             # long memory across runs (outside the repo)
+STOP_FLAG = STUDIO_DIR / "stop_requested.flag"        # the dashboard's Stop button creates it
+STUDIO_INBOX = STUDIO_DIR / "daily_directives.txt"    # the dashboard's order box writes it
+
+# The programmer uses a lighter Claude model; the boss uses the main Claude model (ANTHROPIC_MODEL).
 STAGE_MODELS = {
     "programmer": {"anthropic": os.getenv("PROGRAMMER_ANTHROPIC_MODEL", "anthropic/claude-sonnet-5-5")},
 }
 
 ROLES = {
+    "reviewer": {
+        "role": "Boss",
+        "goal": "Pick the one task the team works on tonight, and at the end review everything against the brief, the roadmap and AGENTS.md.",
+        "backstory": "You are the strict boss of the studio. You follow AGENTS.md and the roadmap, never start work reserved for another agent, and judge by what is really in the files.",
+    },
     "manager": {
-        "role": "Team Manager (COO)",
-        "goal": "Run how the team works: choose one roadmap task that fits the directive and write a technical brief for it.",
-        "backstory": "You are a meticulous project manager. You follow AGENTS.md and the roadmap, and you never start work reserved for another agent.",
+        "role": "Team Manager",
+        "goal": "Turn the boss's brief into a work plan: what each team member must do and hand over, and who reports to whom.",
+        "backstory": "You run how the team works as a whole. You keep everyone on the one task and make the hand-overs clear.",
     },
     "visionary": {
         "role": "Visionary",
-        "goal": "Think ahead and propose bold, outside-the-box ideas for the art and gameplay of the chosen task.",
-        "backstory": "You are a general thinker who looks past the brief. You offer ideas as options and never decide them for the team.",
+        "goal": "Think ahead with bold, outside-the-box ideas for art and gameplay, host the team meetings, and relay what matters.",
+        "backstory": "You are the most general thinker and have the longest memory of the team. You offer ideas as options and never decide them for the team.",
     },
     "designer": {
         "role": "Gameplay Designer & Balancer",
@@ -100,8 +105,8 @@ ROLES = {
         "backstory": "You keep the whole game looking like one game. You judge by reading the files, not by memory.",
     },
     "programmer": {
-        "role": "Lead Programmer",
-        "goal": "Implement the refined brief in Godot 4.7.2 GDScript, following the output format exactly.",
+        "role": "Programmer",
+        "goal": "Implement the refined brief in Godot 4.7.2 GDScript, following the output format exactly, and fix the bugs the archivist reports.",
         "backstory": "You are an elite engineer working in an existing project. You read the files you touch first, keep changes small, and never claim code was run.",
     },
     "bug_checker": {
@@ -114,15 +119,10 @@ ROLES = {
         "goal": "Judge the runtime cost of the programmer's output and rank the risks.",
         "backstory": "You know Godot costs: per-frame work, allocations, node counts and scene loads. You name only costs you can see in the code.",
     },
-    "reviewer": {
-        "role": "Boss Reviewer",
-        "goal": "Review everything the team produced against the brief, the roadmap task and AGENTS.md, and give a clear verdict.",
-        "backstory": "You are the strict boss. You find real defects and rule breaks, and you start your answer with APPROVE or REVISE.",
-    },
     "archivist": {
         "role": "Archivist & Antiquarian",
-        "goal": "Write a plain record of the run: the task, each role's decision, the model it used, the verdict and one lesson.",
-        "backstory": "You keep the team's memory. You write plainly and never repeat the full code.",
+        "goal": "Collect every bug finding, old and new, into a clear report for the programmer, and keep a plain record of each run.",
+        "backstory": "You keep the team's records and its bug list. You write plainly and never repeat the full code.",
     },
 }
 
@@ -267,10 +267,16 @@ _llm_cache = {}
 
 
 # ---------------------------------------------------------------------------
-# 2. Helpers
+
 # ---------------------------------------------------------------------------
-STEP_LOG = None  # set in main(): the run folder's 00_steps.txt
-CONFIG_PATH = RUNS_DIR.parent / "studio_config.json"  # written by the dashboard: which roles are on
+# 2. Helpers: log, run state, stop, providers
+# ---------------------------------------------------------------------------
+STEP_LOG = None   # set in main(): the run folder's 00_steps.txt
+STATE = None      # set in main(): the live run state the dashboard reads
+
+
+class StopRequested(Exception):
+    pass
 
 
 def log(message):
@@ -281,13 +287,72 @@ def log(message):
             handle.write(line + "\n")
 
 
+class RunState:
+    """run_state.json in the run folder: every step, its status and provider. Written atomically."""
+
+    def __init__(self, run_dir, team, settings, planned):
+        self.path = run_dir / "run_state.json"
+        self.lock = threading.Lock()
+        self.data = {
+            "status": "running", "pid": os.getpid(), "run": run_dir.name,
+            "started": time.time(), "alive_at": time.time(), "message": "",
+            "planned_steps": planned, "steps": [], "relay": "", "notes": {},
+            "task": "", "team": team, "settings": settings,
+        }
+        self.write()
+
+    def write(self):
+        with self.lock:
+            self.data["alive_at"] = time.time()
+            text = json.dumps(self.data, ensure_ascii=False, indent=1)
+            tmp = self.path.with_name("run_state.json.tmp")
+            tmp.write_text(text, encoding="utf-8")
+            for _ in range(5):  # the dashboard may be reading the file on Windows
+                try:
+                    os.replace(tmp, self.path)
+                    return
+                except PermissionError:
+                    time.sleep(0.2)
+
+    def add_step(self, role, kind, title):
+        step = {"n": len(self.data["steps"]) + 1, "role": role, "kind": kind, "title": title,
+                "status": "running", "provider": "", "file": "", "started": time.time(), "ended": None}
+        self.data["steps"].append(step)
+        self.write()
+        return step
+
+    def finish_step(self, step, status, provider="", file=""):
+        step.update(status=status, provider=provider, file=file, ended=time.time())
+        self.write()
+
+    def set(self, **values):
+        self.data.update(values)
+        self.write()
+
+
+def heartbeat():
+    while STATE is not None and STATE.data["status"] == "running":
+        time.sleep(10)
+        STATE.write()
+
+
+def check_stop():
+    if STOP_FLAG.exists():
+        try:
+            STOP_FLAG.unlink()
+        except OSError:
+            pass
+        raise StopRequested()
+
+
+def team_now():
+    return td.load_config(CONFIG_PATH)
+
+
 def role_enabled(stage):
-    """Read the dashboard's switch for this role. Read on every stage, so a switch can change during a run."""
-    try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        return bool(data.get("roles", {}).get(stage, True))
-    except (OSError, ValueError):
-        return True
+    """Read the dashboard's switch for this role before every step, so a switch can change during a run."""
+    team, _ = team_now()
+    return team[stage]["enabled"]
 
 
 def get_llm(provider, model=None):
@@ -299,41 +364,36 @@ def get_llm(provider, model=None):
 
 
 def run_stage(stage, description, expected_output, inputs):
-    """Run one role. Try its ranked providers in order; the next one takes over if one fails."""
+    """Run one call for a role. Try its ranked providers in order; the next one takes over if one fails.
+    Returns (text, "provider (model)")."""
     role = ROLES[stage]
-    if not role_enabled(stage):
-        log(f"{stage}: switched off in the dashboard, skipped")
-        return f"(Skipped: the {role['role']} is switched off in the dashboard for this run.)"
+    team, _ = team_now()
     failures = []
-
-    for provider in ROLE_ROUTES[stage]:
+    for provider in team[stage]["providers"]:
         model = STAGE_MODELS.get(stage, {}).get(provider, MODELS[provider])
         llm = get_llm(provider, model)
         if llm is None:
             failures.append(f"{provider}: no API key set")
+            log(f"{stage}: {provider} skipped, no API key")
             continue
-
         for attempt in range(1, RETRIES_PER_PROVIDER + 1):
+            check_stop()
             try:
                 log(f"{stage}: trying {provider} ({model}), attempt {attempt}")
-                agent = Agent(
-                    role=role["role"],
-                    goal=role["goal"],
-                    backstory=role["backstory"],
-                    verbose=True,
-                    allow_delegation=False,
-                    llm=llm,
-                    tools=READ_TOOLS,
-                )
+                agent = Agent(role=role["role"], goal=role["goal"], backstory=role["backstory"],
+                              verbose=True, allow_delegation=False, llm=llm, tools=READ_TOOLS)
                 task = Task(description=description, expected_output=expected_output, agent=agent)
                 crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=True)
                 result = crew.kickoff(inputs=inputs)
                 text = (getattr(result, "raw", None) or str(result)).strip()
                 if not text:
                     raise RuntimeError("empty response")
-                PROVIDER_USED[stage] = f"{provider} ({model})"
+                used = f"{provider} ({model})"
+                PROVIDER_USED[stage] = used
                 log(f"{stage}: done via {provider}")
-                return text
+                return text, used
+            except StopRequested:
+                raise
             except Exception as exc:
                 message = str(exc)
                 failures.append(f"{provider} attempt {attempt}: {type(exc).__name__}: {message[:300]}")
@@ -342,7 +402,6 @@ def run_stage(stage, description, expected_output, inputs):
                     break
                 if attempt < RETRIES_PER_PROVIDER:
                     time.sleep(RETRY_DELAY_SECONDS)
-
     raise RuntimeError(f"All providers failed for '{stage}':\n" + "\n".join(failures))
 
 
@@ -386,12 +445,17 @@ def build_context():
 
 
 def read_directive():
-    try:
-        text = INBOX.read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        log("daily_directives.txt not found in the project root. Using the roadmap's next task.")
-        return DEFAULT_DIRECTIVE
-    return text or DEFAULT_DIRECTIVE
+    """The dashboard's order box (studio folder) first, then daily_directives.txt in the project root."""
+    for path in (STUDIO_INBOX, INBOX):
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if text:
+            log(f"Directive read from {path.name} in {path.parent.name}.")
+            return text
+    log("No directive given. Using the roadmap's next task.")
+    return DEFAULT_DIRECTIVE
 
 
 def safe_target(rel):
@@ -486,7 +550,11 @@ def git_ready():
 
 
 def publish(title, body, signature):
+    """Commit on a new branch, push, open a draft PR, then return to the branch we started on
+    (so the launcher's git pull keeps updating main)."""
+    original = run(["git", "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip() or "main"
     branch = f"studio/{datetime.now().strftime('%Y%m%d-%H%M')}"
+    message = None
     for cmd in (
         ["git", "checkout", "-b", branch],
         ["git", "add", "-A"],
@@ -495,11 +563,18 @@ def publish(title, body, signature):
     ):
         result = run(cmd)
         if result.returncode != 0:
-            return f"Stopped at '{' '.join(cmd)}':\n{result.stderr.strip()}"
-    if shutil.which("gh") is None:
-        return f"Pushed branch {branch}. Install the GitHub CLI (gh) to open the pull request automatically."
-    result = run(["gh", "pr", "create", "--draft", "--title", title, "--body", body])
-    return result.stdout.strip() or result.stderr.strip()
+            message = f"Stopped at '{' '.join(cmd)}':\n{result.stderr.strip()}"
+            break
+    if message is None:
+        if shutil.which("gh") is None:
+            message = f"Pushed branch {branch}. Install the GitHub CLI (gh) to open the pull request automatically."
+        else:
+            result = run(["gh", "pr", "create", "--draft", "--title", title, "--body", body])
+            message = result.stdout.strip() or result.stderr.strip()
+    back = run(["git", "checkout", original])
+    if back.returncode != 0:
+        message += f"\nCould not return to {original}: {back.stderr.strip()}"
+    return message
 
 
 def print_key_diagnostic():
@@ -513,170 +588,389 @@ def print_key_diagnostic():
 
 
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
 # 3. The night shift
 # ---------------------------------------------------------------------------
+def clip(text, limit):
+    text = text or ""
+    return text if len(text) <= limit else text[:limit] + "\n[... cut for length ...]"
+
+
+def title_of(key):
+    return td.ROLE_INFO[key]["title"]
+
+
+def tree_text(team):
+    lines = []
+
+    def walk(key, depth):
+        role = team[key]
+        state = "on" if role["enabled"] else "OFF"
+        providers = " > ".join(td.PROVIDER_LABELS[p] for p in role["providers"])
+        lines.append(f"{'  ' * depth}- {title_of(key)} [{key}] ({state}; {providers})")
+        for child in td.ROLE_ORDER:
+            if team[child]["reports_to"] == key:
+                walk(child, depth + 1)
+
+    for key in td.ROLE_ORDER:
+        if team[key]["reports_to"] is None:
+            walk(key, 0)
+    return "\n".join(lines)
+
+
+def past_archives(limit, skip_run):
+    if limit <= 0 or not RUNS_DIR.exists():
+        return []
+    out = []
+    for run_dir in sorted((p for p in RUNS_DIR.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True):
+        if run_dir.name == skip_run:
+            continue
+        for name in ("archive.md", "10_archive.md"):
+            record = run_dir / name
+            if record.exists():
+                out.append(f"--- run {run_dir.name} ---\n" + clip(record.read_text(encoding="utf-8", errors="replace"), 1500))
+                break
+        if len(out) >= limit:
+            break
+    return out
+
+
+def notes_path(role):
+    return MEMORY_DIR / f"{role}_notes.md"
+
+
+def trim_notes(role, keep_runs):
+    """Keep the notes of the last keep_runs runs only."""
+    path = notes_path(role)
+    if not path.exists():
+        return
+    sections = re.split(r"(?m)^(?=## Run )", path.read_text(encoding="utf-8", errors="replace"))
+    sections = [s for s in sections if s.strip()]
+    runs = []
+    for section in sections:
+        name = section.split(",", 1)[0]
+        if name not in runs:
+            runs.append(name)
+    kept_runs = set(runs[-keep_runs:]) if keep_runs > 0 else set()
+    path.write_text("".join(s for s in sections if s.split(",", 1)[0] in kept_runs), encoding="utf-8")
+
+
+class Shift:
+    """One night shift: who has said what, the latest meeting relay, and how reports travel up the hierarchy."""
+
+    def __init__(self, run_dir, team, settings, context):
+        self.run_dir, self.team, self.settings, self.context = run_dir, team, settings, context
+        self.latest = {}      # role -> its latest output this run
+        self.history = []     # (role, step title, text), in order
+        self.relay, self.notes = "", {}
+        self.meetings_held, self.mark = 0, 0
+
+    def team_notes(self, role):
+        reach = self.settings["report_reach"]
+        above = td.chain_up(self.team, role)
+        below = [k for k in td.ROLE_ORDER if self.team[k]["reports_to"] == role]
+        parts = [
+            f"You report to: {title_of(above[0]) + f' ({len(above)} level(s) below the top)' if above else 'nobody; you are at the top'}.\n"
+            f"Reporting to you: {', '.join(title_of(k) for k in below) or 'nobody'}."
+        ]
+        if above and above[0] in self.latest:
+            parts.append(f"FROM YOUR SUPERVISOR ({title_of(above[0])}):\n" + clip(self.latest[above[0]], 5000))
+        for key in td.ROLE_ORDER:
+            if key != role and key in self.latest and role in td.chain_up(self.team, key)[:reach]:
+                parts.append(f"REPORT FROM {title_of(key)}:\n" + clip(self.latest[key], 4000))
+        if self.relay:
+            parts.append("LATEST MEETING RELAY:\n" + clip(self.relay, 4000))
+        if self.notes.get(role):
+            parts.append("NOTE FOR YOU FROM THE MEETING:\n" + self.notes[role])
+        records = past_archives(self.team[role]["memory_runs"], self.run_dir.name)
+        if records:
+            parts.append(f"YOUR MEMORY OF THE LAST {len(records)} RUN(S):\n" + "\n\n".join(records))
+        if notes_path(role).exists():
+            parts.append("YOUR OWN NOTES FROM EARLIER MEETINGS:\n" + notes_path(role).read_text(encoding="utf-8", errors="replace")[-12000:])
+        return "\n\n".join(parts)
+
+    def step(self, role, kind, title, description, expected, inputs, critical=False):
+        """Run one step for a role. Returns its text, or None if the role is off or (non-critical) failed."""
+        check_stop()
+        record = STATE.add_step(role, kind, title)
+        if not role_enabled(role):
+            log(f"{role}: switched off in the dashboard, skipped ({title})")
+            STATE.finish_step(record, "skipped")
+            return None
+        inputs = dict(inputs, context=self.context, team_notes=self.team_notes(role))
+        description += ("\n\nYOUR PLACE IN THE TEAM, WHAT THEY SENT YOU, AND YOUR MEMORY:\n{team_notes}"
+                        "\n\nPROJECT CONTEXT:\n{context}")
+        try:
+            text, used = run_stage(role, description, expected, inputs)
+        except StopRequested:
+            STATE.finish_step(record, "stopped")
+            raise
+        except Exception as exc:
+            STATE.finish_step(record, "failed")
+            if critical:
+                raise
+            log(f"{role}: gave up on this step, the team carries on without it ({str(exc)[:200]})")
+            return None
+        name = f"{record['n']:02d}_{kind}.md"
+        (self.run_dir / name).write_text(text, encoding="utf-8")
+        STATE.finish_step(record, "done", used, name)
+        self.latest[role] = text
+        self.history.append((role, title, text))
+        return text
+
+    def meeting(self, label):
+        """The host (the Visionary by default) talks with the team and relays what matters."""
+        settings = self.settings["meetings"]
+        host = settings["host"]
+        self.meetings_held += 1
+        n = self.meetings_held
+        team, _ = team_now()
+        attendees = [a for a in (settings["attendees"] or td.ROLE_ORDER) if a != host and team[a]["enabled"]]
+        work = "\n\n".join(f"{title_of(r)} - {t}:\n{clip(x, 3000)}" for r, t, x in self.history[self.mark:])
+        work = work or "(no new work since the last meeting)"
+        log(f"meeting {n} ({label}): hosted by {host}; attendees: {', '.join(attendees) or 'none'}")
+        transcript = work
+        if settings["style"] == "round_table" and attendees:
+            asks = self.step(
+                host, f"meeting{n}_questions", f"Meeting {n} ({label}): {title_of(host)} prepares questions",
+                description=("You host a short team meeting ({label}). Read the work since the last meeting. Write one "
+                             "question for each attendee that moves the task on, catches a risk, or links their work to "
+                             "someone else's. Write exactly one line per attendee: ASK role_key: question. "
+                             "Attendees (role keys): {attendees}.\n\nWORK SINCE THE LAST MEETING:\n{work}"),
+                expected="One line per attendee, in the form ASK role_key: question.",
+                inputs={"label": label, "attendees": ", ".join(attendees), "work": work})
+            questions = {}
+            for key, question in re.findall(r"^\s*ASK\s+([a-z_]+)\s*:\s*(.+)$", asks or "", re.M):
+                if key in attendees and key not in questions:
+                    questions[key] = question.strip()
+            answers = []
+            for key in attendees:
+                if key not in questions:
+                    continue
+                answer = self.step(
+                    key, f"meeting{n}_{key}", f"Meeting {n}: {title_of(key)} answers the {title_of(host)}",
+                    description=("You are in a team meeting ({label}). The {host_title} asks you: {question}\n\nAnswer in "
+                                 "a few sentences from your own role and work. Say what you need from others, if anything."
+                                 "\n\nYOUR WORK SO FAR THIS RUN:\n{own_work}"),
+                    expected="A short answer, at most 120 words.",
+                    inputs={"label": label, "host_title": title_of(host), "question": questions[key],
+                            "own_work": clip(self.latest.get(key, "(you have not worked yet in this run)"), 4000)})
+                if answer:
+                    answers.append(f"{title_of(key)} was asked: {questions[key]}\nAnswer: {answer}")
+            transcript = work + "\n\nMEETING ANSWERS:\n" + ("\n\n".join(answers) or "(no answers)")
+        relay = self.step(
+            host, f"meeting{n}_relay", f"Meeting {n} ({label}): {title_of(host)} relays to the team",
+            description=("You hosted a team meeting ({label}). Relay what matters. First write the word RELAY, then at "
+                         "most ten short bullets everyone must know. Then, only where one member needs something "
+                         "specific, one line per member: TO role_key: note. Valid role keys: {keys}.\n\nMEETING:\n{transcript}"),
+            expected="RELAY with up to ten bullets, then optional TO role_key: note lines.",
+            inputs={"label": label, "keys": ", ".join(td.ROLE_ORDER), "transcript": transcript})
+        self.mark = len(self.history)
+        if not relay:
+            return
+        self.relay = relay
+        self.notes = {k: v.strip() for k, v in re.findall(r"^\s*TO\s+([a-z_]+)\s*:\s*(.+)$", relay, re.M) if k in td.ROLE_ORDER}
+        STATE.set(relay=relay, notes=self.notes)
+        MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+        with open(notes_path(host), "a", encoding="utf-8") as handle:
+            handle.write(f"\n## Run {self.run_dir.name}, meeting {n} ({label})\n{relay}\n")
+        trim_notes(host, self.team[host]["memory_runs"])
+
+
+def plan_count(team, settings):
+    """The most steps this run can take (fix rounds may end early), for the dashboard's progress bar."""
+    meetings = settings["meetings"]
+    attendees = [a for a in (meetings["attendees"] or td.ROLE_ORDER) if a != meetings["host"] and team[a]["enabled"]]
+    per_meeting = (2 + len(attendees)) if meetings["style"] == "round_table" else 1
+    count = 1 + (0 if settings["lead"] == "manager" else 1) + 4
+    count += per_meeting * (int(meetings["after_planning"]) + int(meetings["after_build"]))
+    count += 4 + 3 * settings["fix_rounds"] + 2
+    return count
+
+
 def main():
+    global STEP_LOG, STATE
     print_key_diagnostic()
     if not any(KEYS.values()):
         sys.exit("No API keys found. Check that .env is in the project folder or its parent.")
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    run_dir = RUNS_DIR / stamp
+    run_dir = RUNS_DIR / datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
-    global STEP_LOG
     STEP_LOG = run_dir / "00_steps.txt"
+    try:
+        STOP_FLAG.unlink()  # a stale stop request from an earlier run
+    except OSError:
+        pass
+    team, settings = team_now()
+    STATE = RunState(run_dir, team, settings, plan_count(team, settings))
+    threading.Thread(target=heartbeat, daemon=True).start()
+    try:
+        night_shift(run_dir, team, settings)
+        STATE.set(status="finished")
+    except StopRequested:
+        log("Stopped from the dashboard. The finished steps are in the run folder.")
+        STATE.set(status="stopped", message="Stopped from the dashboard.")
+    except Exception as exc:
+        log(f"The night shift failed: {str(exc)[:500]}")
+        STATE.set(status="failed", message=str(exc)[:2000])
+        raise
+
+
+def night_shift(run_dir, team, settings):
     today = datetime.now().strftime("%Y-%m-%d")
     directive = read_directive()
     context = build_context()
     current = current_version()
     log(f"Project version {current}. Starting the Night Shift. Run folder: {run_dir}")
+    log("Team: " + "; ".join(
+        f"{k} reports to {team[k]['reports_to'] or 'nobody'}" for k in td.ROLE_ORDER))
+    shift = Shift(run_dir, team, settings, context)
 
-    brief = run_stage(
-        "manager",
-        description=(
-            "You are the Team Manager. Read the project context and the directive. Before you choose, check "
-            "the repo with your tools: list the project files, read the roadmap's 'next' tasks, and search for "
-            "any script the directive touches. Never guess what a file contains. Name the files you read. Choose the single "
-            "task marked 'next' in docs/roadmap.json that best fits the directive. Write a three-point "
-            "technical brief that names its task id. Do not choose work reserved for another agent. "
-            "Do not build anything in docs/DESIGN_PROPOSALS.md unless the directive asks for it.\n\n"
-            "DIRECTIVE:\n{directive}\n\nPROJECT CONTEXT:\n{context}"
-        ),
-        expected_output="A three-point technical brief that names one roadmap task id.",
-        inputs={"directive": directive, "context": context},
-    )
-    (run_dir / "01_brief.md").write_text(brief, encoding="utf-8")
+    # ---- The boss (or the chosen lead) picks the task ----
+    lead = next((k for k in [settings["lead"], "reviewer", "manager"] if role_enabled(k)), settings["lead"])
+    brief = shift.step(
+        lead, "brief", f"{title_of(lead)} picks the task",
+        description=("You lead tonight's night shift. Read the project context and the directive. Before you choose, check "
+                     "the repo with your tools: list the project files, read the roadmap's 'next' tasks, and search for "
+                     "any script the directive touches. Never guess what a file contains. Name the files you read. Choose "
+                     "the single task marked 'next' in docs/roadmap.json that best fits the directive. Write a three-point "
+                     "technical brief whose first line names the task id. Do not choose work reserved for another agent. "
+                     "Do not build anything in docs/DESIGN_PROPOSALS.md unless the directive asks for it.\n\nDIRECTIVE:\n{directive}"),
+        expected="A three-point technical brief whose first line names one roadmap task id.",
+        inputs={"directive": directive}, critical=True)
+    if not brief:
+        raise RuntimeError("Nobody could pick the task: the lead is switched off.")
+    STATE.set(task=brief.strip().splitlines()[0][:200])
 
-    ideas = run_stage(
-        "visionary",
-        description=(
-            "You are the Visionary. Think ahead beyond the brief. Using your tools, read the art and design docs the "
-            "chosen task touches, then propose up to three bold, outside-the-box ideas for its art and gameplay that fit "
-            "the project's direction. Mark each idea as optional. Do not design the change and do not write code.\n\n"
-            "BRIEF:\n{brief}\n\nPROJECT CONTEXT:\n{context}"
-        ),
-        expected_output="Up to three optional ideas for art and gameplay, each with a one-line reason and the doc it draws on.",
-        inputs={"brief": brief, "context": context},
-    )
-    (run_dir / "02_visionary.md").write_text(ideas, encoding="utf-8")
+    # ---- Planning ----
+    plan = ""
+    if lead != "manager":
+        plan = shift.step(
+            "manager", "plan", "Team Manager writes the work plan",
+            description=("You run how the team works. Turn the brief into a work plan for tonight: for each switched-on "
+                         "member, what they must do and hand over, and to whom. Keep everyone on the one task. Point out "
+                         "any member whose work is not needed tonight.\n\nBRIEF:\n{brief}\n\nTHE TEAM:\n{tree}"),
+            expected="A work plan: one short section per team member.",
+            inputs={"brief": brief, "tree": tree_text(team)}) or ""
+    ideas = shift.step(
+        "visionary", "ideas", "Visionary thinks ahead",
+        description=("Think ahead beyond the brief. Using your tools, read the art and design docs the task touches, then "
+                     "propose up to three bold, outside-the-box ideas for its art and gameplay that fit the project's "
+                     "direction. Mark each idea as optional. Use your memory of earlier runs. Do not write code."
+                     "\n\nBRIEF:\n{brief}\n\nWORK PLAN:\n{plan}"),
+        expected="Up to three optional ideas, each with a one-line reason and the doc it draws on.",
+        inputs={"brief": brief, "plan": plan or "(none)"}) or "(the Visionary did not work this run)"
+    design = shift.step(
+        "designer", "design", "Gameplay Designer refines the brief",
+        description=("Before you refine, read the scripts and docs the chosen task touches, using your tools, and name them. "
+                     "Refine the brief with the timings, values and checks its roadmap task needs. Do not invent new "
+                     "mechanics. Where the roadmap or the user has not decided a design point, write it as a question. "
+                     "Adopt a visionary idea only where the roadmap supports it.\n\nBRIEF:\n{brief}\n\nWORK PLAN:\n{plan}"
+                     "\n\nVISIONARY IDEAS:\n{ideas}"),
+        expected="A refined brief, plus a list of open design questions.",
+        inputs={"brief": brief, "plan": plan or "(none)", "ideas": ideas}) or brief
+    art_plan = shift.step(
+        "art_director", "art_plan", "Art Bot writes the art plan",
+        description=("Using your tools, read docs/ART_PRODUCTION_PROGRESS.md, docs/ART_DIRECTION.md and any art or room doc "
+                     "the task touches. Write the art plan for this task: what must be drawn or changed, and the visual "
+                     "rules each piece must follow. Never change files under art/; new art always needs the user's "
+                     "approval. Say so plainly if no art change is needed.\n\nREFINED BRIEF:\n{design}\n\nVISIONARY IDEAS:\n{ideas}"),
+        expected="An art plan, or 'no art change needed'.",
+        inputs={"design": design, "ideas": ideas}) or "(no art plan this run)"
+    art_notes = shift.step(
+        "art_polish", "art_polish", "Art Polish checks coherence",
+        description=("Check the art plan against docs/ART_DIRECTION.md and the existing art docs. Read the files with your "
+                     "tools before you judge them. Find clashes in style, palette or naming, and say how to fix each."
+                     "\n\nART PLAN:\n{art_plan}"),
+        expected="Coherence notes: approved items, and a fix for each clash.",
+        inputs={"art_plan": art_plan}) or art_plan
+    if settings["meetings"]["after_planning"]:
+        shift.meeting("after planning")
 
-    design = run_stage(
-        "designer",
-        description=(
-            "You are the Gameplay Designer & Balancer. Before you refine, read the scripts and docs the chosen task touches, "
-            "using your tools, and name them. Refine the brief with the timings, values and checks its roadmap "
-            "task needs. Do not invent new mechanics. Where the roadmap or the user has not decided a design "
-            "point, write it as a question instead of deciding it. Adopt a visionary idea only where the roadmap supports it. "
-            "Design is Codex's area under docs/WORK_PLAN.md.\n\n"
-            "BRIEF:\n{brief}\n\nVISIONARY IDEAS:\n{ideas}\n\nPROJECT CONTEXT:\n{context}"
-        ),
-        expected_output="A refined brief, plus a list of open design questions.",
-        inputs={"brief": brief, "ideas": ideas, "context": context},
-    )
-    (run_dir / "03_design.md").write_text(design, encoding="utf-8")
+    # ---- Build, with the archivist reporting bugs back to the programmer ----
+    code_output, bug_report = "", ""
+    if role_enabled("programmer"):
+        code_output = shift.step(
+            "programmer", "code_r0", "Programmer writes the code",
+            description=("Before you write, read every file you will change in full, using your tools (page long files with "
+                         "start_line). Each FILE block must contain the complete updated file, and you must not change lines "
+                         "you did not read. Implement the refined brief in the Godot project. Work only on the chosen roadmap "
+                         "task. Follow the art notes where they apply. Follow the output format below exactly."
+                         "\n\nOUTPUT FORMAT:\n{protocol}\n\nREFINED BRIEF:\n{design}\n\nART NOTES:\n{art_notes}"),
+            expected="File blocks, one changelog entry block and any roadmap status lines, in the required format.",
+            inputs={"protocol": PROTOCOL, "design": design, "art_notes": art_notes}, critical=True) or ""
+        performance = ""
+        old_bugs = (MEMORY_DIR / "open_bugs.md").read_text(encoding="utf-8", errors="replace") \
+            if (MEMORY_DIR / "open_bugs.md").exists() else "(no open bugs recorded)"
+        for round_no in range(settings["fix_rounds"] + 1):
+            bugs = shift.step(
+                "bug_checker", f"bugs_r{round_no}", f"Bug Checker checks the code (round {round_no})",
+                description=("Read the programmer's output and each original file it changes, using your tools. Look for real "
+                             "bugs: broken references, wrong types, null access, missing signals, edits to hot files or art. "
+                             "Report only bugs you can point to.\n\nBRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}"),
+                expected="A list of bugs, each with file, line and severity, or 'no bugs found'.",
+                inputs={"brief": brief, "code_output": code_output}) or "(the Bug Checker did not work this round)"
+            if round_no == 0:
+                performance = shift.step(
+                    "performance", "performance", "Performance Tester judges the cost",
+                    description=("Judge the cost of the programmer's output: per-frame work, allocations, node counts and scene "
+                                 "loads. Name only costs you can see in the code. Refer to docs/PERFORMANCE.md where it "
+                                 "applies.\n\nPROGRAMMER OUTPUT:\n{code_output}"),
+                    expected="Performance risks ranked by severity, or 'no risks found'.",
+                    inputs={"code_output": code_output}) or "(no performance check this run)"
+            bug_report = shift.step(
+                "archivist", f"bug_report_r{round_no}", f"Archivist reports the bugs to the Programmer (round {round_no})",
+                description=("Collect the findings into one bug report for the programmer. Include the bug checker's and the "
+                             "performance tester's real findings, and any old open bug that concerns the files this change "
+                             "touches. Leave out anything outside tonight's task. Start with exactly FIX NEEDED or NO FIX "
+                             "NEEDED on the first line, then a numbered list: file, line, what is wrong, what to do."
+                             "\n\nBUG CHECKER:\n{bugs}\n\nPERFORMANCE TESTER:\n{performance}\n\nOLD OPEN BUGS:\n{old_bugs}"
+                             "\n\nPROGRAMMER OUTPUT:\n{code_output}"),
+                expected="FIX NEEDED or NO FIX NEEDED, then a numbered bug list.",
+                inputs={"bugs": bugs, "performance": performance, "old_bugs": clip(old_bugs, 6000),
+                        "code_output": code_output}) or bugs
+            if round_no == settings["fix_rounds"] or re.match(r"\s*NO FIX NEEDED", bug_report, re.I):
+                break
+            fixed = shift.step(
+                "programmer", f"code_r{round_no + 1}", f"Programmer fixes the reported bugs (round {round_no + 1})",
+                description=("The archivist reports these bugs in your output. Fix them. Read the files again with your tools "
+                             "where you need to. Your new output replaces your previous one completely: repeat every FILE "
+                             "block that belongs in the change, with the fixes applied, the changelog entry and the roadmap "
+                             "lines.\n\nOUTPUT FORMAT:\n{protocol}\n\nBUG REPORT:\n{bug_report}\n\nYOUR PREVIOUS OUTPUT:\n{code_output}"),
+                expected="The complete corrected output in the required format.",
+                inputs={"protocol": PROTOCOL, "bug_report": bug_report, "code_output": code_output})
+            if fixed:
+                code_output = fixed
+        if bug_report:
+            MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+            (MEMORY_DIR / "open_bugs.md").write_text(f"From run {run_dir.name}:\n{bug_report}", encoding="utf-8")
+    else:
+        log("programmer: switched off in the dashboard, so no code is written this run")
+    if settings["meetings"]["after_build"] and code_output:
+        shift.meeting("after build")
 
-    art_plan = run_stage(
-        "art_director",
-        description=(
-            "You are the Art Bot. Using your tools, read docs/ART_DIRECTION.md and any art or room doc the task touches. "
-            "Write the art plan for this task: what must be drawn or changed, and the visual rules each piece must follow. "
-            "Do not change files under art/. Write concrete art prompts only when the task needs new art. Say so plainly "
-            "if no art change is needed.\n\n"
-            "REFINED BRIEF:\n{design}\n\nVISIONARY IDEAS:\n{ideas}\n\nPROJECT CONTEXT:\n{context}"
-        ),
-        expected_output="An art plan: the visual changes and the rules for each, or 'no art change needed'.",
-        inputs={"design": design, "ideas": ideas, "context": context},
-    )
-    (run_dir / "04_art.md").write_text(art_plan, encoding="utf-8")
-
-    art_notes = run_stage(
-        "art_polish",
-        description=(
-            "You are the Art Polish & Coherence Manager. Check the art plan against docs/ART_DIRECTION.md and the existing "
-            "art docs. Read the files with your tools before you judge them. Find clashes in style, palette or naming, "
-            "and say how to fix each one.\n\n"
-            "ART PLAN:\n{art_plan}\n\nPROJECT CONTEXT:\n{context}"
-        ),
-        expected_output="Coherence notes: approved items, and a fix for each clash.",
-        inputs={"art_plan": art_plan, "context": context},
-    )
-    (run_dir / "05_art_polish.md").write_text(art_notes, encoding="utf-8")
-
-    code_output = run_stage(
-        "programmer",
-        description=(
-            "You are the Lead Programmer. Before you write, read every file you will change in full, using your "
-            "tools (page long files with start_line). Your FILE block must contain the complete updated file, and "
-            "you must not change lines you did not read. Implement the refined brief in the Godot project. Work only on the "
-            "chosen roadmap task. Follow the art notes where they apply. Follow the output format below exactly.\n\n"
-            "OUTPUT FORMAT:\n{protocol}\n\nREFINED BRIEF:\n{design}\n\nART NOTES:\n{art_notes}\n\nPROJECT CONTEXT:\n{context}"
-        ),
-        expected_output="File blocks, one changelog entry block and any roadmap status lines, in the required format.",
-        inputs={"protocol": PROTOCOL, "design": design, "art_notes": art_notes, "context": context},
-    )
-    (run_dir / "06_programmer_output.txt").write_text(code_output, encoding="utf-8")
-
-    bugs = run_stage(
-        "bug_checker",
-        description=(
-            "You are the Bug Checker. Read the programmer's output and each original file it changes, using your tools. "
-            "Look for real bugs: broken references, wrong types, null access, missing signals, edits to hot files. "
-            "Report only bugs you can point to.\n\n"
-            "BRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}\n\nPROJECT CONTEXT:\n{context}"
-        ),
-        expected_output="A list of bugs, each with file, line and severity, or 'no bugs found'.",
-        inputs={"brief": brief, "code_output": code_output, "context": context},
-    )
-    (run_dir / "07_bugs.md").write_text(bugs, encoding="utf-8")
-
-    performance = run_stage(
-        "performance",
-        description=(
-            "You are the Performance Tester. Judge the cost of the programmer's output: per-frame work, allocations, "
-            "node counts and scene loads. Name only costs you can see in the code. Refer to docs/PERFORMANCE.md where it applies.\n\n"
-            "PROGRAMMER OUTPUT:\n{code_output}\n\nPROJECT CONTEXT:\n{context}"
-        ),
-        expected_output="Performance risks ranked by severity, or 'no risks found'.",
-        inputs={"code_output": code_output, "context": context},
-    )
-    (run_dir / "08_performance.md").write_text(performance, encoding="utf-8")
-
-    review = run_stage(
-        "reviewer",
-        description=(
-            "You are the Boss Reviewer. Use your tools to read each original file the programmer changed, and check "
-            "the output against what is really there. Review everything the team produced against the brief, the roadmap "
-            "task and AGENTS.md. Take the bug checker's and performance tester's findings into account. Find real defects "
-            "and rule breaks: a missing changelog entry, unsigned work, claims that code was tested, edits to art or hot "
-            "files. Start your answer with APPROVE or REVISE.\n\n"
-            "BRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}\n\nBUGS:\n{bugs}\n\nPERFORMANCE:\n{performance}\n\nPROJECT CONTEXT:\n{context}"
-        ),
-        expected_output="A verdict line (APPROVE or REVISE) followed by severity-ranked issues.",
-        inputs={"brief": brief, "code_output": code_output, "bugs": bugs, "performance": performance, "context": context},
-    )
-    (run_dir / "09_review.md").write_text(review, encoding="utf-8")
-
-    notes = "\n\n".join([
-        f"TEAM MANAGER BRIEF:\n{brief}",
-        f"VISIONARY:\n{ideas}",
-        f"DESIGN:\n{design}",
-        f"ART PLAN:\n{art_plan}",
-        f"ART POLISH:\n{art_notes}",
-        f"BUGS:\n{bugs}",
-        f"PERFORMANCE:\n{performance}",
-        f"BOSS REVIEW:\n{review}",
-    ])
-    archive = run_stage(
-        "archivist",
-        description=(
-            "You are the Archivist. Write a plain record of this run: the task, what each role decided, which model each "
-            "role used, the boss verdict, and one lesson for next time. Do not repeat the full code.\n\n"
-            "NOTES FROM EVERY ROLE:\n{notes}"
-        ),
-        expected_output="A short run record in plain English.",
-        inputs={"notes": notes},
-    )
-    (run_dir / "10_archive.md").write_text(archive, encoding="utf-8")
+    # ---- The boss reviews, the archivist records ----
+    review = shift.step(
+        "reviewer", "review", "Boss reviews everything",
+        description=("Use your tools to read each original file the programmer changed, and check the output against what is "
+                     "really there. Review everything the team produced against the brief, the roadmap task and AGENTS.md. "
+                     "Weigh the archivist's final bug report. Find real defects and rule breaks: a missing changelog entry, "
+                     "unsigned work, claims that code was tested, edits to art or hot files. Start your answer with APPROVE "
+                     "or REVISE.\n\nBRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}\n\nFINAL BUG REPORT:\n{bug_report}"),
+        expected="A verdict line (APPROVE or REVISE) followed by severity-ranked issues.",
+        inputs={"brief": brief, "code_output": code_output or "(no code this run)",
+                "bug_report": bug_report or "(no bug report)"}) or "(not reviewed: the Boss is switched off)"
+    notes = "\n\n".join(f"{title_of(r)} - {t}:\n{clip(x, 2500)}" for r, t, x in shift.history if r != "programmer")
+    archive = shift.step(
+        "archivist", "archive", "Archivist records the run",
+        description=("Write a plain record of this run: the task, what each member decided, which provider each used, what "
+                     "the meetings relayed, the bugs found and fixed, the boss's verdict, and one lesson for next time. Do "
+                     "not repeat the code.\n\nMODELS USED:\n{models}\n\nNOTES FROM THE RUN:\n{notes}"),
+        expected="A short run record in plain English.",
+        inputs={"models": "\n".join(f"{k}: {v}" for k, v in PROVIDER_USED.items()), "notes": notes}) \
+        or f"Task: {brief.splitlines()[0]}\nVerdict: {review.splitlines()[0] if review else 'none'}"
+    (run_dir / "archive.md").write_text(archive, encoding="utf-8")
 
     # ---- Apply the work, if there is any and it follows the rules ----
     file_blocks = FILE_RE.findall(code_output)
@@ -687,7 +981,6 @@ def main():
     if not entry_match:
         log("The programmer did not write a changelog entry (AGENTS.md rule 1). No PR was opened. See the run folder.")
         return
-
     ready, reason = git_ready()
     if not ready:
         log(f"Changes were saved to the run folder but not applied: {reason}.")
@@ -695,19 +988,15 @@ def main():
 
     minor = bool(re.search(r"^- Type:\s*minor", entry_match.group(1), re.M | re.I))
     new_version = bump_version(current, minor=minor)
-    programmer_model = PROVIDER_USED.get("programmer", "unknown model")
-    model_label = programmer_model.replace("(", "model id ").replace(")", "")
+    model_label = PROVIDER_USED.get("programmer", "unknown model").replace("(", "model id ").replace(")", "")
     entry = signed_changelog_entry(entry_match.group(1), new_version, today, model_label)
-
     applied, skipped = apply_file_blocks(code_output)
     insert_changelog(entry)
     write_version(new_version)
     roadmap_changed = update_roadmap(ROADMAP_RE.findall(code_output), new_version)
 
-    title = f"Night Shift {new_version}: {brief.splitlines()[0][:60] if brief else 'studio change'}"
-    signature = "Signed-by: Night Shift studio\n" + "\n".join(
-        f"{stage}: {PROVIDER_USED.get(stage, 'not run')}" for stage in ROLES
-    )
+    title = f"Night Shift {new_version}: {brief.strip().splitlines()[0][:60]}"
+    signature = "Signed-by: Night Shift studio\n" + "\n".join(f"{k}: {v}" for k, v in PROVIDER_USED.items())
     body = "\n".join([
         "## Night Shift studio change (draft, for human review)",
         "",
@@ -721,6 +1010,9 @@ def main():
         "",
         "### Boss verdict",
         review[:3000],
+        "",
+        "### Latest meeting relay",
+        shift.relay[:2000] or "(no meeting)",
         "",
         "### Run record (archivist)",
         archive[:2000],
