@@ -174,6 +174,43 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.19 - 2026-11-29 - Night Shift dashboard: usage screen
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.18 (PR #120)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. The dashboard was served in the build sandbox with three simulated night shifts dated over a week and
+four chat answers, and driven in headless Chrome: totals, the by-day chart, the three breakdowns, the tooltip, the measure
+and range switches. The bar colour passed the palette validator against the dashboard's dark surface. No live model call.
+
+### Added / Changed / Fixed / Removed
+- A Usage tab. It counts every AI call the studio made: night-shift steps that finished or failed (a failed call can
+  still be billed) and chat answers; reused and skipped steps and Godot runs are not counted.
+- Range: last 7 days, last 30 days or all time. Measure: dollars, tokens, API requests or AI calls.
+- Four totals with a per-active-day average; a column per day; ranked bars by member (as named in that night), by AI and
+  model, and by activity (task and plan, planning, meetings, build, fix rounds, checks and bug reports, review, run
+  record, boss report, chat). Hovering any bar shows all four measures; every bar carries its value.
+- Calls without a price are counted in tokens and named in the tooltip; estimated counts are marked ~.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_dashboard.py` | M | Usage records endpoint and Usage tab |
+| `project.godot` | M | Version 0.59.19 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.19 |
+| `README.md` | M | Title shows v0.59.19 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/studio_dashboard.py`: OK. Dashboard page JavaScript: `node --check`: OK.
+- Headless Chrome with a week of simulated data: totals, chart, breakdowns, tooltip, switches; no script errors.
+- Palette validator (dataviz skill): bar colour #4f9dfb on #1a1d24, all checks pass.
+- Project checks and bug register: see CI.
+- Not done: live model calls, the dashboard on Windows.
+
+
 ## 0.59.18 - 2026-11-29 - Night Shift studio: Godot tests on the user's PC, exact AI-call count
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC

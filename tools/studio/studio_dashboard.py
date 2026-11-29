@@ -336,6 +336,58 @@ def want_finals():
     return True
 
 
+ACTIVITY_NAMES = [
+    ("brief", "Task and plan"), ("plan", "Task and plan"), ("ideas", "Planning"), ("design", "Planning"),
+    ("art_plan", "Planning"), ("art_polish", "Planning"), ("planning_", "Planning"), ("meeting", "Meetings"),
+    ("code_r0", "Build"), ("code_r", "Fix rounds"), ("bugs_r", "Checks and bug reports"),
+    ("performance", "Checks and bug reports"), ("checks_", "Checks and bug reports"),
+    ("bug_report_r", "Checks and bug reports"), ("review", "Review"), ("archive", "Run record"),
+    ("boss_report", "Boss report"),
+]
+
+
+def activity_of(kind):
+    for prefix, name in ACTIVITY_NAMES:
+        if kind == prefix or kind.startswith(prefix):
+            return name
+    return "Other"
+
+
+def usage_records():
+    """One record per AI call that was made: every night shift's finished or failed steps (reused and skipped steps
+    cost nothing) and every chat answer. Godot runs are not AI calls."""
+    team, _ = td.load_config(CONFIG_PATH)
+    records = []
+
+    def add(when, member, provider_text, activity, usd, tokens, requests, estimated, run):
+        provider_text = provider_text or ""
+        provider = provider_text.split(" ")[0] if provider_text else "unknown"
+        model = provider_text[provider_text.find("(") + 1:provider_text.rfind(")")] if "(" in provider_text else provider
+        records.append({"day": time.strftime("%Y-%m-%d", time.localtime(when or 0)), "member": member,
+                        "ai": td.PROVIDER_LABELS.get(provider, provider), "model": model, "activity": activity,
+                        "usd": usd, "tokens": tokens, "requests": requests, "estimated": bool(estimated), "run": run})
+
+    for run in all_runs():
+        state = read_json(run / "run_state.json") or {}
+        known = state.get("team") or {}
+        for step in state.get("steps", []):
+            if step.get("ai") is False or step.get("status") not in ("done", "failed"):
+                continue
+            role = step.get("role", "")
+            member = (known.get(role) or team.get(role) or {}).get("title") or td.ROLE_INFO.get(role, {}).get("title") or role
+            cost = step.get("cost")
+            add(step.get("started"), member, step.get("provider"), activity_of(str(step.get("kind", ""))),
+                cost if isinstance(cost, (int, float)) else None, (step.get("tokens_in") or 0) + (step.get("tokens_out") or 0),
+                step.get("requests") or 0, step.get("estimated"), run.name)
+    for message in read_chat(100000):
+        if message.get("role") == "boss" and not message.get("error"):
+            cost = message.get("cost")
+            add(message.get("time"), message.get("who") or "Boss", message.get("provider"), "Chat",
+                cost if isinstance(cost, (int, float)) else None, message.get("tokens") or 0, 1 if message.get("tokens") else 0,
+                message.get("estimated"), "chat")
+    return records
+
+
 def chat_error():
     """If the last question's process ended without an answer, show why."""
     proc = ASK["proc"]
@@ -582,6 +634,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(build_state())
         if url.path == "/api/config":
             return self._json(config_payload())
+        if url.path == "/api/usage":
+            return self._json({"records": usage_records(), "today": time.strftime("%Y-%m-%d")})
         if url.path == "/api/orders":
             return self._json({"text": read_text(ORDERS)})
         if url.path == "/api/run":
@@ -797,6 +851,33 @@ PAGE = r"""<!DOCTYPE html>
   .node .chips { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
   .chip { font-size:10.5px; padding:1px 6px; border-radius:99px; background:var(--panel2); border:1px solid var(--line); color:var(--dim); white-space:nowrap; }
   .chip.gold { color:#e3c35a; border-color:#6b5a1f; } .chip.blue { color:#8cbcff; border-color:#2c4f80; } .chip.violet { color:#b9a3f0; border-color:#4b3b80; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:7px; overflow:hidden; }
+  .seg button { border:0; border-radius:0; background:transparent; padding:6px 12px; }
+  .seg button.on { background:var(--panel2); color:var(--text); box-shadow:inset 0 -2px 0 var(--work); }
+  .tiles { grid-template-columns: repeat(4, minmax(0,1fr)); }
+  @media (max-width: 900px) { .tiles { grid-template-columns: repeat(2, minmax(0,1fr)); } }
+  .tile { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .tile .k { font-size:11.5px; text-transform:uppercase; letter-spacing:.07em; color:var(--dim); }
+  .tile .v { font-size:24px; font-weight:600; margin-top:4px; font-variant-numeric:tabular-nums; }
+  .tile .s { font-size:12px; color:var(--dim); margin-top:2px; }
+  .usage3 { grid-template-columns: repeat(3, minmax(0,1fr)); }
+  @media (max-width: 1100px) { .usage3 { grid-template-columns: 1fr; } }
+  .cols { display:flex; align-items:flex-end; gap:2px; height:190px; padding:6px 0 0; border-bottom:1px solid var(--line); position:relative; }
+  .col { flex:1; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; height:100%; cursor:default; min-width:6px; }
+  .col .bar { width:100%; max-width:24px; background:#4f9dfb; border-radius:4px 4px 0 0; min-height:0; }
+  .col:hover .bar { filter:brightness(1.2); }
+  .col.empty .bar { background:transparent; }
+  .daylabels { display:flex; gap:2px; font-size:10.5px; color:var(--dim); margin-top:4px; }
+  .daylabels span { flex:1; text-align:center; white-space:nowrap; overflow:hidden; min-width:6px; }
+  .hrow { display:grid; grid-template-columns: minmax(90px, 38%) 1fr auto; gap:8px; align-items:center; padding:5px 0; font-size:12.5px; }
+  .hrow .lab { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .hrow .track { height:12px; }
+  .hrow .bar { height:12px; background:#4f9dfb; border-radius:0 4px 4px 0; min-width:2px; }
+  .hrow .val { font-variant-numeric:tabular-nums; color:var(--dim); text-align:right; min-width:64px; }
+  .hrow:hover .bar { filter:brightness(1.2); }
+  .tip { position:fixed; pointer-events:none; background:#0d0f13; border:1px solid var(--line); border-radius:7px; padding:7px 9px;
+         font-size:12px; line-height:1.5; z-index:30; display:none; max-width:300px; box-shadow:0 6px 18px rgba(0,0,0,.4); }
+  .tip b { font-weight:600; }
   .report { max-height:420px; overflow:auto; white-space:pre-wrap; font-size:13px; line-height:1.55; }
   select, input[type=number], input[type=text] { font:inherit; color:var(--text); background:#0f1115; border:1px solid var(--line); border-radius:6px; padding:4px 6px; }
   table { width:100%; border-collapse:collapse; }
@@ -837,6 +918,7 @@ PAGE = r"""<!DOCTYPE html>
   <button data-tab="setup">Team setup</button>
   <button data-tab="runs">Runs</button>
   <button data-tab="reports">The boss</button>
+  <button data-tab="usage">Usage</button>
 </nav>
 <div id="banner" class="banner"></div>
 
@@ -1011,6 +1093,35 @@ PAGE = r"""<!DOCTYPE html>
     <table><thead><tr><th>Run</th><th>State</th><th>Task</th><th>Spent</th><th></th></tr></thead><tbody id="reports"></tbody></table>
   </section>
 </div>
+
+<div id="tab-usage" class="tab">
+  <div class="row" style="margin-bottom:12px;gap:14px">
+    <div class="seg" id="uRange">
+      <button data-v="7" class="on">Last 7 days</button><button data-v="30">Last 30 days</button><button data-v="all">All time</button>
+    </div>
+    <label class="muted" for="uMeasure">Measure</label>
+    <select id="uMeasure">
+      <option value="usd">Dollars</option><option value="tokens">Tokens</option>
+      <option value="requests">API requests</option><option value="calls">AI calls</option>
+    </select>
+    <span class="spacer"></span><span class="muted" id="uNote"></span>
+  </div>
+  <div class="grid tiles" id="uTiles"></div>
+  <section style="margin:14px 0">
+    <h2 id="uDayTitle">By day</h2>
+    <div class="cols" id="uDays"></div>
+  </section>
+  <div class="grid usage3">
+    <section><h2>By member</h2><div id="uMembers"></div></section>
+    <section><h2>By AI and model</h2><div id="uAis"></div></section>
+    <section><h2>By activity</h2><div id="uActs"></div></section>
+  </div>
+  <p class="muted" style="font-size:12px;margin-top:12px">Every AI call the studio made: night-shift steps that finished or failed (a failed call
+    can still be billed) and chat answers. Reused steps cost nothing and are not counted; Godot test runs are not AI calls.
+    Dollars come from the prices in Team setup; a count marked ~ was estimated because the provider reported nothing.</p>
+</div>
+
+<div id="tip" class="tip"></div>
 
 <div id="drawerBack" class="drawer-back"></div>
 <div id="drawer" class="drawer">
@@ -1605,11 +1716,117 @@ async function resetSetup() {
   const d = await api("/api/config/reset", {}); CFG = d.config; drawSetup(); $("setupNote").textContent = d.message; drawn.team = null; poll();
 }
 
+/* ---------------- usage (drawn when the tab is open) ---------------- */
+let U = null, uRange = "7";
+const MEASURES = {usd: "Dollars", tokens: "Tokens", requests: "API requests", calls: "AI calls"};
+function fmt(measure, v, est) {
+  const a = est ? "~" : "";
+  if (measure === "usd") return a + "$" + (v < 100 ? v.toFixed(2) : v.toFixed(0));
+  if (measure === "tokens") return a + (v >= 1e6 ? (v / 1e6).toFixed(2) + "M" : v >= 1e4 ? Math.round(v / 1e3) + "k" : v.toLocaleString());
+  return v.toLocaleString();
+}
+function sumUp(rows) {
+  const t = {usd: 0, tokens: 0, requests: 0, calls: 0, unpriced: 0, est: false};
+  for (const r of rows) {
+    t.usd += r.usd || 0; t.tokens += r.tokens; t.requests += r.requests; t.calls += 1;
+    if (r.usd == null && r.tokens) t.unpriced += 1;
+    if (r.estimated) t.est = true;
+  }
+  return t;
+}
+function tipShow(e, lines) {
+  const tip = $("tip"); tip.replaceChildren();
+  lines.forEach((l, i) => { const d = el(i === 0 ? "b" : "div", "", l); tip.append(d); });
+  tip.style.display = "block";
+  const x = Math.min(window.innerWidth - tip.offsetWidth - 12, e.clientX + 14), y = Math.min(window.innerHeight - tip.offsetHeight - 12, e.clientY + 14);
+  tip.style.left = x + "px"; tip.style.top = y + "px";
+}
+function tipHide() { $("tip").style.display = "none"; }
+function tipLines(title, t) {
+  return [title, "$" + t.usd.toFixed(2) + (t.unpriced ? " (+" + t.unpriced + " calls without a price)" : ""),
+          (t.est ? "~" : "") + t.tokens.toLocaleString() + " tokens", t.requests.toLocaleString() + " API requests", t.calls + " AI calls"];
+}
+async function loadUsage() {
+  try { U = await api("/api/usage"); drawUsage(); } catch (e) { $("uNote").textContent = "Could not load usage."; }
+}
+function drawUsage() {
+  if (!U) return;
+  const measure = $("uMeasure").value;
+  const days = [];
+  if (uRange === "all") {
+    const all = [...new Set(U.records.map((r) => r.day))].sort();
+    if (all.length) { let d = new Date(all[0] + "T12:00:00"); const end = new Date(U.today + "T12:00:00"); while (d <= end) { days.push(d.toISOString().slice(0, 10)); d.setDate(d.getDate() + 1); } }
+  } else {
+    const end = new Date(U.today + "T12:00:00");
+    for (let i = Number(uRange) - 1; i >= 0; i--) { const d = new Date(end); d.setDate(d.getDate() - i); days.push(d.toISOString().slice(0, 10)); }
+  }
+  const inRange = new Set(days);
+  const rows = U.records.filter((r) => inRange.has(r.day));
+  const total = sumUp(rows);
+  $("uNote").textContent = rows.length ? rows.length + " AI calls in this range" : "No AI calls in this range yet.";
+  // tiles: the four measures
+  const tiles = $("uTiles"); tiles.replaceChildren();
+  const daysWith = new Set(rows.map((r) => r.day)).size || 1;
+  for (const [k, label] of Object.entries(MEASURES)) {
+    const t = el("div", "tile");
+    t.append(el("div", "k", label), el("div", "v", fmt(k, total[k], k === "tokens" && total.est)),
+             el("div", "s", "about " + fmt(k, total[k] / daysWith, false) + " per active day"));
+    tiles.append(t);
+  }
+  // by day: one column per day, one series (the chosen measure)
+  $("uDayTitle").textContent = "By day · " + MEASURES[measure];
+  const byDay = Object.fromEntries(days.map((d) => [d, []]));
+  for (const r of rows) byDay[r.day].push(r);
+  const vals = days.map((d) => sumUp(byDay[d]));
+  const max = Math.max(...vals.map((v) => v[measure]), 0) || 1;
+  const cols = $("uDays"); cols.replaceChildren();
+  const labels = el("div", "daylabels");
+  const every = Math.max(1, Math.ceil(days.length / 14));
+  days.forEach((d, i) => {
+    const v = vals[i];
+    const col = el("div", "col" + (v[measure] ? "" : " empty"));
+    const bar = el("div", "bar"); bar.style.height = v[measure] ? "max(2px, " + (100 * v[measure] / max) + "%)" : "0"; col.append(bar);
+    const title = new Date(d + "T12:00:00").toLocaleDateString([], {weekday: "short", day: "numeric", month: "short"});
+    col.onmousemove = (e) => tipShow(e, v.calls ? tipLines(title, v) : [title, "No AI calls"]);
+    col.onmouseleave = tipHide;
+    cols.append(col);
+    labels.append(el("span", "", i % every === 0 ? d.slice(5).replace("-", "/") : ""));
+  });
+  cols.after(labels);
+  document.querySelectorAll("#tab-usage .daylabels").forEach((n, i, all) => { if (n !== labels) n.remove(); });
+  // ranked breakdowns
+  const ranked = (box, keyFn) => {
+    const groups = {};
+    for (const r of rows) (groups[keyFn(r)] = groups[keyFn(r)] || []).push(r);
+    const list = Object.entries(groups).map(([k, g]) => [k, sumUp(g)]).sort((a, b) => b[1][measure] - a[1][measure]);
+    const top = (list[0] && list[0][1][measure]) || 1;
+    const node = $(box); node.replaceChildren();
+    if (!list.length) { node.append(el("div", "muted", "Nothing yet.")); return; }
+    for (const [k, t] of list) {
+      const row = el("div", "hrow");
+      const track = el("div", "track"); const bar = el("div", "bar"); bar.style.width = (100 * t[measure] / top) + "%"; track.append(bar);
+      row.append(el("span", "lab", k), track, el("span", "val", fmt(measure, t[measure], measure === "tokens" && t.est)));
+      row.title = "";
+      row.onmousemove = (e) => tipShow(e, tipLines(k, t)); row.onmouseleave = tipHide;
+      node.append(row);
+    }
+  };
+  ranked("uMembers", (r) => r.member);
+  ranked("uAis", (r) => r.ai + " · " + r.model.replace(/^[a-z]+\//, ""));
+  ranked("uActs", (r) => r.activity);
+}
+document.querySelectorAll("#uRange button").forEach((b) => b.onclick = () => {
+  uRange = b.dataset.v; document.querySelectorAll("#uRange button").forEach((x) => x.classList.toggle("on", x === b)); drawUsage();
+});
+$("uMeasure").onchange = drawUsage;
+setInterval(() => { if ($("tab-usage").classList.contains("on")) loadUsage(); }, 30000);
+
 /* ---------------- wiring ---------------- */
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => {
   for (const x of document.querySelectorAll("nav button")) x.classList.toggle("on", x === b);
   for (const t of document.querySelectorAll(".tab")) t.classList.toggle("on", t.id === "tab-" + b.dataset.tab);
   if (b.dataset.tab === "setup") loadSetup();
+  if (b.dataset.tab === "usage") loadUsage();
   if (b.dataset.tab === "live" || b.dataset.tab === "setup") drawn.team = null;
 };
 $("startBtn").onclick = () => {
