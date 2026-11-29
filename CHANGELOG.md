@@ -142,6 +142,42 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.10 - 2026-11-29 - Night Shift dashboard: Chrome first, stays open
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.9 (PR #109)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The watchdog was tested in the build sandbox: with no page connecting, the dashboard stops after about a minute.
+The app window was not run on the user's PC.
+
+### Added / Changed / Fixed / Removed
+- Chrome is the first choice for the app window, then Edge.
+- The dashboard no longer stops when the browser process ends. Chrome can hand off to a copy already running and exit at once,
+  which stopped the dashboard straight away.
+- Instead, the dashboard stops when the page has been gone for 45 seconds and no night shift is running. A night shift keeps
+  running even if the window is closed. The Quit button still stops everything.
+- Stops with a logged reason in `dashboard_log.txt`.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_dashboard.py` | M | Chrome first; page watchdog instead of browser-exit shutdown |
+| `project.godot` | M | Version 0.59.10 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.10 |
+| `README.md` | M | Title shows v0.59.10 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/studio_dashboard.py`: OK.
+- Watchdog: stops with a logged reason when the page never connects.
+- Project checks: see CI.
+
+### Open decisions
+- Whether the app window opens on the user's PC is still to be confirmed.
+
+
 ## 0.59.9 - 2026-11-29 - Night Shift dashboard: better browser detection and crash log
 
 - Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
