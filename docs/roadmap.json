@@ -18,7 +18,7 @@
       "29 Nov 2026: added p16, the Night Shift studio (tooling, 0.59.3–0.59.19), so the timeline shows that work."
     ],
     "datesNote": "Future dates are planning forecasts, not agreed deadlines. The replacement monitor step inherits an unconfirmed window, not a new estimate. The 0.59.0 per-part-test reservation is released; Claude coordinates the monitor version. Only 0.60.0 (checker) remains reserved here. Later dates are not pulled forward; Steam launch has no date.",
-    "main": "0.59.20",
+    "main": "0.59.21",
     "notChecked": [
       "ChatGPT's playtest records (chatgpt.com library links) are not reachable from Claude; items that come from them are marked so.",
       "The forecast calendar is a planning assumption, not measured velocity."
@@ -26,7 +26,7 @@
     "repo": "https://github.com/123rearearcode/nighshift_real",
     "source": "ChatGPT's development roadmap (snapshot main 0.58.3 / 732a0e4), checked against the repository at main 0.58.5 and the work done in the Claude chat.",
     "title": "Nightshift roadmap",
-    "updatedAt": "2026-11-29T05:45:00Z",
+    "updatedAt": "2026-11-29T07:00:00Z",
     "live": "https://claude.ai/artifact/Q2BjGkZigwUqGzLjcE5p7C",
     "howToUpdate": "Agents: read this file before choosing work. When your PR finishes or changes a roadmap item, update that item's status/detail here in the same PR (keep ids; new items get a new id in their phase). Set about.main to the PR's version. Claude syncs this file with the live page the user edits; if they disagree, the live page wins. Latest explicit user scope decisions override stale snapshots, including the live page; carry D182–D184 into the next Claude sync. Cancelled tasks retain their ids and are excluded from active completion totals.",
     "scopeUpdatedBy": "Codex (GPT-6, model id not exposed by this session), ChatGPT Work",
@@ -1904,14 +1904,14 @@
     {
       "id": "p16",
       "order": 8.7,
-      "title": "The Night Shift studio",
-      "version": "0.59.3–0.59.19",
+      "title": "The Night Shift studio (now Moonlighter)",
+      "version": "0.59.3–0.59.21",
       "state": "done",
       "start": "2026-11-29",
       "end": "2026-11-29",
       "forecast": false,
       "kind": "tooling",
-      "summary": "The overnight AI team that works on this repo: roles, hierarchy, meetings, budgets, Godot tests on your PC, and the dashboard. Tooling under tools/studio/, not game code.",
+      "summary": "The overnight AI team that works on this repo. Built here as \"Night Shift\" (tools/studio, 0.59.3–0.59.20); since 0.59.21 it is its own private repo, Moonlighter, which still opens draft PRs here. Its work and bugs are tracked there.",
       "gate": "Merged with CI green. Not yet run end to end with live models.",
       "items": [
         {
@@ -1962,58 +1962,62 @@
         {
           "id": "p16-06",
           "title": "Fix B101 (Studio tooling / Security, medium)",
-          "status": "next",
+          "status": "done",
           "order": 60,
-          "detail": "The studio dashboard's POST endpoints (/api/start, /api/toggle, /api/stop, /api/quit) check neither Origin nor Host, so any web page the user visits can start a paid run that pushes a branch and opens a draft PR",
+          "detail": "Fixed in Moonlighter 1.0.0 (its own repo): only the dashboard's own page may change things.",
           "refs": [
             "docs/BUGS.md"
           ],
-          "who": "team",
-          "updatedAt": "2026-11-29T05:45:00Z",
-          "updatedBy": "claude",
-          "whoNote": "the team can do it by editing files and running the automated tests"
+          "updatedAt": "2026-11-29T07:00:00Z",
+          "updatedBy": "claude"
         },
         {
           "id": "p16-07",
           "title": "Fix B102 (Studio tooling, low)",
-          "status": "next",
+          "status": "done",
           "order": 70,
-          "detail": "studio_app.py still lists the old four roles; the first line from a ten-role run (e.g. visionary) raises KeyError in _set_stage inside _poll, which stops the window updating; its history reads 04_review.md, now the art plan",
+          "detail": "Fixed by removal: Moonlighter has no Tkinter window.",
           "refs": [
             "docs/BUGS.md"
           ],
-          "who": "team",
-          "updatedAt": "2026-11-29T05:45:00Z",
-          "updatedBy": "claude",
-          "whoNote": "the team can do it by editing files and running the automated tests"
+          "updatedAt": "2026-11-29T07:00:00Z",
+          "updatedBy": "claude"
         },
         {
           "id": "p16-08",
-          "title": "Fix B103 (Studio tooling, low)",
-          "status": "next",
+          "title": "Moved to Moonlighter: Fix B103 (Studio tooling, low)",
+          "status": "done",
           "order": 80,
-          "detail": "The studio writes files before any git step; a bad roadmap.json or project.godot block, or a failed branch checkout, leaves the changes uncommitted on the current branch and every later run refuses at git_ready",
+          "detail": "Moved to Moonlighter as M1; tracked in its docs/BUGS.md.",
           "refs": [
             "docs/BUGS.md"
           ],
-          "who": "team",
-          "updatedAt": "2026-11-29T05:45:00Z",
-          "updatedBy": "claude",
-          "whoNote": "the team can do it by editing files and running the automated tests"
+          "updatedAt": "2026-11-29T07:00:00Z",
+          "updatedBy": "claude"
         },
         {
           "id": "p16-09",
-          "title": "Fix B104 (Studio tooling, low)",
-          "status": "next",
+          "title": "Moved to Moonlighter: Fix B104 (Studio tooling, low)",
+          "status": "done",
           "order": 90,
-          "detail": "User-reported (0.59.11 changelog): on the user's PC the dashboard server stopped a few seconds after the app window opened, without a logged reason (0.59.10 fixed an earlier stop when Chrome handed off)",
+          "detail": "Moved to Moonlighter as M2; tracked in its docs/BUGS.md.",
           "refs": [
             "docs/BUGS.md"
           ],
-          "who": "team",
-          "updatedAt": "2026-11-29T05:45:00Z",
-          "updatedBy": "claude",
-          "whoNote": "the team can do it by editing files and running the automated tests"
+          "updatedAt": "2026-11-29T07:00:00Z",
+          "updatedBy": "claude"
+        },
+        {
+          "id": "p16-10",
+          "order": 100,
+          "status": "done",
+          "title": "Moved to its own repo: Moonlighter",
+          "updatedAt": "2026-11-29T07:00:00Z",
+          "refs": [
+            "README.md",
+            "DEVELOPMENT.md"
+          ],
+          "detail": "0.59.21: tools/studio removed; Moonlighter (123rearearcode/moonlighter, private) works on this repo from the user's PC and opens draft PRs on moonlighter/... branches."
         }
       ],
       "updatedAt": "2026-11-29T05:45:00Z",

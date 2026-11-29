@@ -1,4 +1,4 @@
-# Nightshift - Godot Foundation Trial (v0.59.20)
+# Nightshift - Godot Foundation Trial (v0.59.21)
 
 0.59.2, the first day from the notebook: what customers hand over waits on the counter until you put it away or carry it (one thing in your arms); a small backpack is 8 x 6 and slides in when you rest the pointer on the right edge; the stock room is seen from the front; the laptop is drawn at a tower's scale; laptops under a pile can crack their lid; on the repair bench you lift the PC onto the mat, unscrew it and take the panel off; the thermal steps are a movable manual; customers slide in and out; buying reviews shows on the till at once (B85). The approved laptop art is in; the new art waits for approval. Stacked on PR #101.
 
@@ -399,3 +399,9 @@ The game is still silent: audio cue hooks and six mixer buses are ready for futu
 
 ## Test cleanup in 0.20.1
 Gameplay is unchanged. See docs/TESTING.md for required suites, short/full diagnostics and the visible non-blocking report of the existing lever/highlight defects. Documentation-only changes skip the game run; bench/physics changes retain the full matrix.
+
+## The overnight AI studio
+
+The AI team that works on this repo overnight and opens draft PRs is **Moonlighter**, its own repo since
+29 November 2026: [123rearearcode/moonlighter](https://github.com/123rearearcode/moonlighter) (private). It used to
+live here in `tools/studio` as "Night Shift".
