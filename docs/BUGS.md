@@ -136,10 +136,10 @@ not a structural review or a fix. Full current-state evidence: [REVIEW_CONSOLIDA
 | B98 | Open | Medium | Storage / Backpack | Carry (and Pack for a laptop) takes the bottom item out from under a pile without checking blocked(); the laptop on top keeps its "on" link and is drawn floating | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
 | B99 | Open | Low | Bench / Manual | The thermal paste manual (970,500, 300x196) covers the right part of the paste stage's status text, and the mouse wheel over it also turns the held tool | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
 | B100 | Open | Low | Customers / Laptop | A returning laptop customer (Mara) brings a tower: make_ticket_job("") returns before _carry_in, and draw_case's as_laptop refuses scripted people | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
-| B101 | Open | Medium | Studio tooling / Security | The studio dashboard's POST endpoints (/api/start, /api/toggle, /api/stop, /api/quit) check neither Origin nor Host, so any web page the user visits can start a paid run that pushes a branch and opens a draft PR | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
-| B102 | Open | Low | Studio tooling | studio_app.py still lists the old four roles; the first line from a ten-role run (e.g. visionary) raises KeyError in _set_stage inside _poll, which stops the window updating; its history reads 04_review.md, now the art plan | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
-| B103 | Open | Low | Studio tooling | The studio writes files before any git step; a bad roadmap.json or project.godot block, or a failed branch checkout, leaves the changes uncommitted on the current branch and every later run refuses at git_ready | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
-| B104 | Open | Low | Studio tooling | User-reported (0.59.11 changelog): on the user's PC the dashboard server stopped a few seconds after the app window opened, without a logged reason (0.59.10 fixed an earlier stop when Chrome handed off) | — | User report recorded in the 0.59.11 changelog entry; cause unknown |
+| B101 | Fixed | Medium | Studio tooling / Security | The studio dashboard's POST endpoints (/api/start, /api/toggle, /api/stop, /api/quit) check neither Origin nor Host, so any web page the user visits can start a paid run that pushes a branch and opens a draft PR | 0.59.21 | The studio left this repo in 0.59.21; fixed in Moonlighter 1.0, where tests/test_dashboard.py checks it |
+| B102 | Fixed | Low | Studio tooling | studio_app.py still lists the old four roles; the first line from a ten-role run (e.g. visionary) raises KeyError in _set_stage inside _poll, which stops the window updating; its history reads 04_review.md, now the art plan | 0.59.21 | The studio left this repo in 0.59.21; the old window is not in Moonlighter |
+| B103 | Open | Low | Studio tooling | Moved to Moonlighter as M1 (its own repo since 0.59.21); tracked there. The studio writes files before any git step; a bad roadmap.json or project.godot block, or a failed branch checkout, leaves the changes uncommitted on the current branch and every later run refuses at git_ready | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B104 | Open | Low | Studio tooling | Moved to Moonlighter as M2 (its own repo since 0.59.21); tracked there. User-reported (0.59.11 changelog): on the user's PC the dashboard server stopped a few seconds after the app window opened, without a logged reason (0.59.10 fixed an earlier stop when Chrome handed off) | — | User report recorded in the 0.59.11 changelog entry; cause unknown |
 | B105 | Fixed | Medium | Studio budgets | each step's token count included every earlier step that used the same AI connection, so spending grew too fast (and a provider that reported nothing counted as free) | 0.59.16 | Simulated night shift with CrewAI-style running totals; see details |
 
 ## Known limitations and design debt (not closed bugs)
@@ -1372,8 +1372,8 @@ then-current design wording do not override the current status, D150 or the late
 
 - Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PRs #103–#111), 29 November 2026
 - Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; the studio was not run
-- Fixed in: — (open; studio tooling owner)
-- Root cause: `tools/studio/studio_dashboard.py` `do_POST` (lines 411–433) listens on 127.0.0.1 (good) but checks neither `Origin` nor `Host`, and parses the body with `json.loads` whatever its Content-Type, so a `text/plain` cross-site "simple request" (`fetch(..., {method:"POST", mode:"no-cors"})`) reaches `/api/start`, `/api/toggle`, `/api/stop` and `/api/quit`. A DNS-rebinding page can also read `/api/state` (logs and model output).
+- Fixed in: 0.59.21: the studio left this repo. Fixed in Moonlighter 1.0 (header, Host and Origin checks; tested there).
+- Root cause: studio_dashboard.py (then in tools/studio; now in Moonlighter) `do_POST` (lines 411–433) listens on 127.0.0.1 (good) but checks neither `Origin` nor `Host`, and parses the body with `json.loads` whatever its Content-Type, so a `text/plain` cross-site "simple request" (`fetch(..., {method:"POST", mode:"no-cors"})`) reaches `/api/start`, `/api/toggle`, `/api/stop` and `/api/quit`. A DNS-rebinding page can also read `/api/state` (logs and model output).
 - Expected / actual: only the dashboard page can control the studio / any page open in the user's browser can start a paid multi-provider run that ends in `git push` and a draft PR, switch roles off, or stop the dashboard. Browsers' private-network protections may block some of this; not relied on.
 - Fix direction (for the owner): reject requests whose `Host` is not `127.0.0.1:<port>`/`localhost:<port>` or whose `Origin` is present and different; require `Content-Type: application/json` or a per-launch token in a header.
 - Regression / evidence: none yet.
@@ -1382,8 +1382,8 @@ then-current design wording do not override the current status, D150 or the late
 
 - Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PRs #103–#111), 29 November 2026
 - Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; the studio was not run
-- Fixed in: — (open; studio tooling owner)
-- Root cause: `tools/studio/studio_app.py` line 24 still lists `["manager", "designer", "programmer", "reviewer"]`, while `nightshift_studio.py` now runs ten roles (line 76 on). The first stage line for another role (for example `visionary`) raises `KeyError` at `self.role_widgets[role]` (line 308) inside `_poll`, which catches only `queue.Empty`, so `root.after(200, self._poll)` is never scheduled again. Run history also reads `04_review.md` (line 80), now the art plan.
+- Fixed in: 0.59.21: the studio left this repo; Moonlighter has no Tkinter window.
+- Root cause: studio_app.py (then in tools/studio; now in Moonlighter) line 24 still lists `["manager", "designer", "programmer", "reviewer"]`, while `nightshift_studio.py` now runs ten roles (line 76 on). The first stage line for another role (for example `visionary`) raises `KeyError` at `self.role_widgets[role]` (line 308) inside `_poll`, which catches only `queue.Empty`, so `root.after(200, self._poll)` is never scheduled again. Run history also reads `04_review.md` (line 80), now the art plan.
 - Expected / actual: the window follows the run / it stops updating at the first new role, including the end-of-run handling.
 - Regression / evidence: none yet.
 
@@ -1391,8 +1391,8 @@ then-current design wording do not override the current status, D150 or the late
 
 - Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PRs #103–#111), 29 November 2026
 - Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; the studio was not run
-- Fixed in: — (open; studio tooling owner)
-- Root cause: `tools/studio/nightshift_studio.py` writes the programmer's files and the changelog (around lines 702–705) before any git step. If a `FILE:` block for `docs/roadmap.json` is not valid JSON, `update_roadmap` raises; if `project.godot` loses its `config/version` line, `write_version` raises; if `git checkout -b studio/YYYYMMDD-HHMM` fails (two runs in one minute, or the branch exists), the run stops (lines 488–498). Each leaves the changes uncommitted on whatever branch was checked out, and every later run refuses at `git_ready` (line 483). `publish` also branches from local HEAD without fetching, so a stale checkout picks a version that collides with main.
+- Fixed in: — (moved to Moonlighter as M1)
+- Root cause: nightshift_studio.py (then in tools/studio; now in Moonlighter) writes the programmer's files and the changelog (around lines 702–705) before any git step. If a `FILE:` block for `docs/roadmap.json` is not valid JSON, `update_roadmap` raises; if `project.godot` loses its `config/version` line, `write_version` raises; if `git checkout -b studio/YYYYMMDD-HHMM` fails (two runs in one minute, or the branch exists), the run stops (lines 488–498). Each leaves the changes uncommitted on whatever branch was checked out, and every later run refuses at `git_ready` (line 483). `publish` also branches from local HEAD without fetching, so a stale checkout picks a version that collides with main.
 - Fix direction (for the owner): create the branch first, validate generated JSON/version before writing, and roll back on failure.
 - Regression / evidence: none yet.
 
@@ -1400,10 +1400,10 @@ then-current design wording do not override the current status, D150 or the late
 
 - Found: 0.59.11 (user report recorded by the 0.59.11 changelog entry, 29 November 2026); filed by the scheduled Code checker because no row existed (AGENTS rule 6)
 - Reported by: the user, through the Claude desktop app session that wrote 0.59.11; row by Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled)
-- Fixed in: — (open; 0.59.11 adds a heartbeat and exit log to find the cause)
+- Fixed in: — (moved to Moonlighter as M2)
 - Root cause: Unknown. 0.59.10 fixed a different stop (the dashboard quit when Chrome handed off to a running copy and exited); that earlier fix also has no row of its own.
 - Expected / actual: the dashboard stays up while its window is open / "the server stopped a few seconds later without a logged reason".
-- Regression / evidence: none yet; `tools/studio/dashboard_log.txt` on the user's PC should now show the heartbeat and exit reason.
+- Regression / evidence: none yet; dashboard_log.txt (then in tools/studio; now in Moonlighter) on the user's PC should now show the heartbeat and exit reason.
 
 ### B105 — token counts grew across steps that shared an AI connection
 
