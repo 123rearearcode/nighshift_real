@@ -174,6 +174,35 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.22 - 2026-11-29 - Moonlighter's profile of Nightshift
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: 0.59.21 (PR #124)
+- Type: patch (one config file and docs; no game code, art or save changes)
+
+### Execution status
+Godot was not run: no game file changed. Moonlighter's tests read this kind of file (Moonlighter PR #2).
+
+### Added / Changed / Fixed / Removed
+- Added `moonlighter.json`. Moonlighter now works on any project, so the rules it used to hard-code for Nightshift
+  live here: the single-owner hot files (bench_view.gd, tool_rig.gd, game_state.gd), art/ and addons/ never written,
+  no work from docs/DESIGN_PROPOSALS.md without the user's orders, 0.60.0 reserved for the checker, and where the art
+  and performance docs are. Moonlighter's team can read this file but never change it.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `moonlighter.json` | A | Moonlighter's profile of this project |
+| `DEVELOPMENT.md` | M | File map row |
+| `README.md` | M | Version 0.59.22 |
+| `docs/roadmap.json` | M | about.main |
+| `project.godot` | M | Version 0.59.22 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -I tools/check_project.py`, `tools/test_ci_scope.py`, `tools/check_bug_register.py`, `tools/test_bug_register.py`.
+- Not done: Godot (nothing to run).
+
 ## 0.59.21 - 2026-11-29 - Moonlighter 1.0: the overnight AI studio moves to its own repo
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC

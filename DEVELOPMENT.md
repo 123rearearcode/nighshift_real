@@ -141,6 +141,7 @@ Update this table whenever files change. The checker fails if a file is missing 
 | `tools/test_delivered_parts.gd` | tooling | Same-model identity/health, collection, comeback receipts, undo/refit, return to stock, all six kinds and reload |
 | `project.godot` | config | Settings, `config/version`, main scene `start.tscn`, autoloads `GameState` and `AudioFeedback` |
 | `.gitignore` | config | Ignores `.godot/` cache and export files |
+| `moonlighter.json` | config | Moonlighter's profile of this project: kind, protected paths, single-owner files and notes for its team |
 | `README.md` | docs | How to import and run; what each screen does |
 | `HANDOFF.md` | docs | Signed handoff: state, rules for every bot, how to update the changelog, open tasks |
 | `AGENTS.md` | docs | Short pointer for any AI agent to the files above |
