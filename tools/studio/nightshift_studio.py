@@ -56,32 +56,73 @@ NON_RETRYABLE_MARKERS = ("404", "401", "NOT_FOUND", "UNAUTHENTICATED", "PERMISSI
 # 1. Roles, routes and project guard-rails
 # ---------------------------------------------------------------------------
 ROLE_ROUTES = {
-    "manager":    ["gemini", "anthropic", "openai"],   # COO: large context, task choice
-    "designer":   ["openai", "anthropic", "gemini"],   # design refinement within the roadmap task
-    "programmer": ["anthropic", "openai", "gemini"],   # GDScript engineering
-    "reviewer":   ["anthropic", "openai", "gemini"],   # final review and rule check
+    "manager":     ["gemini", "anthropic", "openai"],   # team manager: runs how the team works, picks the task
+    "visionary":   ["openai", "gemini", "anthropic"],   # thinks ahead, outside-the-box ideas
+    "designer":    ["openai", "gemini", "anthropic"],   # gameplay designer and balancer
+    "art_director": ["gemini", "openai", "anthropic"],  # art bot: art plan for the task
+    "art_polish":  ["gemini", "anthropic", "openai"],   # art polish and coherence manager
+    "programmer":  ["anthropic", "openai", "gemini"],   # writes the code (Claude)
+    "bug_checker": ["anthropic", "openai", "gemini"],   # finds real bugs
+    "performance": ["openai", "gemini", "anthropic"],   # performance tester: whoever has tokens left
+    "reviewer":    ["anthropic", "openai", "gemini"],   # boss: reviews everything (stronger Claude model)
+    "archivist":   ["anthropic", "gemini", "openai"],   # archivist and antiquarian: run record
+}
+
+# Per-role model overrides. The programmer uses a lighter Claude model; the boss uses the main Claude model.
+STAGE_MODELS = {
+    "programmer": {"anthropic": os.getenv("PROGRAMMER_ANTHROPIC_MODEL", "anthropic/claude-sonnet-5-5")},
 }
 
 ROLES = {
     "manager": {
-        "role": "Studio Manager / COO",
-        "goal": "Choose one roadmap task that fits the directive and write a technical brief for it.",
+        "role": "Team Manager (COO)",
+        "goal": "Run how the team works: choose one roadmap task that fits the directive and write a technical brief for it.",
         "backstory": "You are a meticulous project manager. You follow AGENTS.md and the roadmap, and you never start work reserved for another agent.",
     },
+    "visionary": {
+        "role": "Visionary",
+        "goal": "Think ahead and propose bold, outside-the-box ideas for the art and gameplay of the chosen task.",
+        "backstory": "You are a general thinker who looks past the brief. You offer ideas as options and never decide them for the team.",
+    },
     "designer": {
-        "role": "Game Designer & Balancer",
+        "role": "Gameplay Designer & Balancer",
         "goal": "Add the timings, values and checks the chosen roadmap task needs, without inventing new mechanics.",
         "backstory": "You are a careful designer. Design choices the roadmap or the user has not decided become questions, not decisions.",
+    },
+    "art_director": {
+        "role": "Art Bot",
+        "goal": "Write the art plan for the chosen task: what to draw or change and the visual rules each piece follows.",
+        "backstory": "You are a pixel-art director who follows the project's art direction and never edits the art folder.",
+    },
+    "art_polish": {
+        "role": "Art Polish & Coherence Manager",
+        "goal": "Check the art plan against the art direction and fix any clash in style, palette or naming.",
+        "backstory": "You keep the whole game looking like one game. You judge by reading the files, not by memory.",
     },
     "programmer": {
         "role": "Lead Programmer",
         "goal": "Implement the refined brief in Godot 4.7.2 GDScript, following the output format exactly.",
         "backstory": "You are an elite engineer working in an existing project. You read the files you touch first, keep changes small, and never claim code was run.",
     },
+    "bug_checker": {
+        "role": "Bug Checker",
+        "goal": "Find real bugs in the programmer's output and report each with its file and line.",
+        "backstory": "You are a sharp tester. You report only bugs you can point to in the code.",
+    },
+    "performance": {
+        "role": "Performance Tester",
+        "goal": "Judge the runtime cost of the programmer's output and rank the risks.",
+        "backstory": "You know Godot costs: per-frame work, allocations, node counts and scene loads. You name only costs you can see in the code.",
+    },
     "reviewer": {
-        "role": "Lead Reviewer / QA",
-        "goal": "Check the programmer's output against the brief, the roadmap task and AGENTS.md, and give a clear verdict.",
-        "backstory": "You are a strict reviewer. You find real defects and rule breaks, and you start your answer with APPROVE or REVISE.",
+        "role": "Boss Reviewer",
+        "goal": "Review everything the team produced against the brief, the roadmap task and AGENTS.md, and give a clear verdict.",
+        "backstory": "You are the strict boss. You find real defects and rule breaks, and you start your answer with APPROVE or REVISE.",
+    },
+    "archivist": {
+        "role": "Archivist & Antiquarian",
+        "goal": "Write a plain record of the run: the task, each role's decision, the model it used, the verdict and one lesson.",
+        "backstory": "You keep the team's memory. You write plainly and never repeat the full code.",
     },
 }
 
@@ -228,31 +269,53 @@ _llm_cache = {}
 # ---------------------------------------------------------------------------
 # 2. Helpers
 # ---------------------------------------------------------------------------
+STEP_LOG = None  # set in main(): the run folder's 00_steps.txt
+CONFIG_PATH = RUNS_DIR.parent / "studio_config.json"  # written by the dashboard: which roles are on
+
+
 def log(message):
-    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+    line = f"[{time.strftime('%H:%M:%S')}] {message}"
+    print(line, flush=True)
+    if STEP_LOG is not None:
+        with open(STEP_LOG, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
 
 
-def get_llm(provider):
-    if provider not in _llm_cache:
+def role_enabled(stage):
+    """Read the dashboard's switch for this role. Read on every stage, so a switch can change during a run."""
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return bool(data.get("roles", {}).get(stage, True))
+    except (OSError, ValueError):
+        return True
+
+
+def get_llm(provider, model=None):
+    model = model or MODELS[provider]
+    if (provider, model) not in _llm_cache:
         key = KEYS[provider]
-        _llm_cache[provider] = LLM(model=MODELS[provider], api_key=key) if key else None
-    return _llm_cache[provider]
+        _llm_cache[(provider, model)] = LLM(model=model, api_key=key) if key else None
+    return _llm_cache[(provider, model)]
 
 
 def run_stage(stage, description, expected_output, inputs):
     """Run one role. Try its ranked providers in order; the next one takes over if one fails."""
     role = ROLES[stage]
+    if not role_enabled(stage):
+        log(f"{stage}: switched off in the dashboard, skipped")
+        return f"(Skipped: the {role['role']} is switched off in the dashboard for this run.)"
     failures = []
 
     for provider in ROLE_ROUTES[stage]:
-        llm = get_llm(provider)
+        model = STAGE_MODELS.get(stage, {}).get(provider, MODELS[provider])
+        llm = get_llm(provider, model)
         if llm is None:
             failures.append(f"{provider}: no API key set")
             continue
 
         for attempt in range(1, RETRIES_PER_PROVIDER + 1):
             try:
-                log(f"{stage}: trying {provider} ({MODELS[provider]}), attempt {attempt}")
+                log(f"{stage}: trying {provider} ({model}), attempt {attempt}")
                 agent = Agent(
                     role=role["role"],
                     goal=role["goal"],
@@ -268,7 +331,7 @@ def run_stage(stage, description, expected_output, inputs):
                 text = (getattr(result, "raw", None) or str(result)).strip()
                 if not text:
                     raise RuntimeError("empty response")
-                PROVIDER_USED[stage] = f"{provider} ({MODELS[provider]})"
+                PROVIDER_USED[stage] = f"{provider} ({model})"
                 log(f"{stage}: done via {provider}")
                 return text
             except Exception as exc:
@@ -460,6 +523,8 @@ def main():
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = RUNS_DIR / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
+    global STEP_LOG
+    STEP_LOG = run_dir / "00_steps.txt"
     today = datetime.now().strftime("%Y-%m-%d")
     directive = read_directive()
     context = build_context()
@@ -469,7 +534,7 @@ def main():
     brief = run_stage(
         "manager",
         description=(
-            "You are the Studio Manager. Read the project context and the directive. Before you choose, check "
+            "You are the Team Manager. Read the project context and the directive. Before you choose, check "
             "the repo with your tools: list the project files, read the roadmap's 'next' tasks, and search for "
             "any script the directive touches. Never guess what a file contains. Name the files you read. Choose the single "
             "task marked 'next' in docs/roadmap.json that best fits the directive. Write a three-point "
@@ -482,19 +547,60 @@ def main():
     )
     (run_dir / "01_brief.md").write_text(brief, encoding="utf-8")
 
+    ideas = run_stage(
+        "visionary",
+        description=(
+            "You are the Visionary. Think ahead beyond the brief. Using your tools, read the art and design docs the "
+            "chosen task touches, then propose up to three bold, outside-the-box ideas for its art and gameplay that fit "
+            "the project's direction. Mark each idea as optional. Do not design the change and do not write code.\n\n"
+            "BRIEF:\n{brief}\n\nPROJECT CONTEXT:\n{context}"
+        ),
+        expected_output="Up to three optional ideas for art and gameplay, each with a one-line reason and the doc it draws on.",
+        inputs={"brief": brief, "context": context},
+    )
+    (run_dir / "02_visionary.md").write_text(ideas, encoding="utf-8")
+
     design = run_stage(
         "designer",
         description=(
-            "You are the Game Designer. Before you refine, read the scripts and docs the chosen task touches, "
+            "You are the Gameplay Designer & Balancer. Before you refine, read the scripts and docs the chosen task touches, "
             "using your tools, and name them. Refine the brief with the timings, values and checks its roadmap "
             "task needs. Do not invent new mechanics. Where the roadmap or the user has not decided a design "
-            "point, write it as a question instead of deciding it. Design is Codex's area under docs/WORK_PLAN.md.\n\n"
-            "BRIEF:\n{brief}\n\nPROJECT CONTEXT:\n{context}"
+            "point, write it as a question instead of deciding it. Adopt a visionary idea only where the roadmap supports it. "
+            "Design is Codex's area under docs/WORK_PLAN.md.\n\n"
+            "BRIEF:\n{brief}\n\nVISIONARY IDEAS:\n{ideas}\n\nPROJECT CONTEXT:\n{context}"
         ),
         expected_output="A refined brief, plus a list of open design questions.",
-        inputs={"brief": brief, "context": context},
+        inputs={"brief": brief, "ideas": ideas, "context": context},
     )
-    (run_dir / "02_design.md").write_text(design, encoding="utf-8")
+    (run_dir / "03_design.md").write_text(design, encoding="utf-8")
+
+    art_plan = run_stage(
+        "art_director",
+        description=(
+            "You are the Art Bot. Using your tools, read docs/ART_DIRECTION.md and any art or room doc the task touches. "
+            "Write the art plan for this task: what must be drawn or changed, and the visual rules each piece must follow. "
+            "Do not change files under art/. Write concrete art prompts only when the task needs new art. Say so plainly "
+            "if no art change is needed.\n\n"
+            "REFINED BRIEF:\n{design}\n\nVISIONARY IDEAS:\n{ideas}\n\nPROJECT CONTEXT:\n{context}"
+        ),
+        expected_output="An art plan: the visual changes and the rules for each, or 'no art change needed'.",
+        inputs={"design": design, "ideas": ideas, "context": context},
+    )
+    (run_dir / "04_art.md").write_text(art_plan, encoding="utf-8")
+
+    art_notes = run_stage(
+        "art_polish",
+        description=(
+            "You are the Art Polish & Coherence Manager. Check the art plan against docs/ART_DIRECTION.md and the existing "
+            "art docs. Read the files with your tools before you judge them. Find clashes in style, palette or naming, "
+            "and say how to fix each one.\n\n"
+            "ART PLAN:\n{art_plan}\n\nPROJECT CONTEXT:\n{context}"
+        ),
+        expected_output="Coherence notes: approved items, and a fix for each clash.",
+        inputs={"art_plan": art_plan, "context": context},
+    )
+    (run_dir / "05_art_polish.md").write_text(art_notes, encoding="utf-8")
 
     code_output = run_stage(
         "programmer",
@@ -502,27 +608,75 @@ def main():
             "You are the Lead Programmer. Before you write, read every file you will change in full, using your "
             "tools (page long files with start_line). Your FILE block must contain the complete updated file, and "
             "you must not change lines you did not read. Implement the refined brief in the Godot project. Work only on the "
-            "chosen roadmap task. Follow the output format below exactly.\n\n"
-            "OUTPUT FORMAT:\n{protocol}\n\nREFINED BRIEF:\n{design}\n\nPROJECT CONTEXT:\n{context}"
+            "chosen roadmap task. Follow the art notes where they apply. Follow the output format below exactly.\n\n"
+            "OUTPUT FORMAT:\n{protocol}\n\nREFINED BRIEF:\n{design}\n\nART NOTES:\n{art_notes}\n\nPROJECT CONTEXT:\n{context}"
         ),
         expected_output="File blocks, one changelog entry block and any roadmap status lines, in the required format.",
-        inputs={"protocol": PROTOCOL, "design": design, "context": context},
+        inputs={"protocol": PROTOCOL, "design": design, "art_notes": art_notes, "context": context},
     )
-    (run_dir / "03_programmer_output.txt").write_text(code_output, encoding="utf-8")
+    (run_dir / "06_programmer_output.txt").write_text(code_output, encoding="utf-8")
+
+    bugs = run_stage(
+        "bug_checker",
+        description=(
+            "You are the Bug Checker. Read the programmer's output and each original file it changes, using your tools. "
+            "Look for real bugs: broken references, wrong types, null access, missing signals, edits to hot files. "
+            "Report only bugs you can point to.\n\n"
+            "BRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}\n\nPROJECT CONTEXT:\n{context}"
+        ),
+        expected_output="A list of bugs, each with file, line and severity, or 'no bugs found'.",
+        inputs={"brief": brief, "code_output": code_output, "context": context},
+    )
+    (run_dir / "07_bugs.md").write_text(bugs, encoding="utf-8")
+
+    performance = run_stage(
+        "performance",
+        description=(
+            "You are the Performance Tester. Judge the cost of the programmer's output: per-frame work, allocations, "
+            "node counts and scene loads. Name only costs you can see in the code. Refer to docs/PERFORMANCE.md where it applies.\n\n"
+            "PROGRAMMER OUTPUT:\n{code_output}\n\nPROJECT CONTEXT:\n{context}"
+        ),
+        expected_output="Performance risks ranked by severity, or 'no risks found'.",
+        inputs={"code_output": code_output, "context": context},
+    )
+    (run_dir / "08_performance.md").write_text(performance, encoding="utf-8")
 
     review = run_stage(
         "reviewer",
         description=(
-            "You are the Lead Reviewer. Use your tools to read each original file the programmer changed, and check "
-            "the output against what is really there. Review the programmer output against the brief, the roadmap task and "
-            "AGENTS.md. Find real defects and rule breaks: a missing changelog entry, unsigned work, claims that "
-            "code was tested, edits to art or hot files. Start your answer with APPROVE or REVISE.\n\n"
-            "BRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}\n\nPROJECT CONTEXT:\n{context}"
+            "You are the Boss Reviewer. Use your tools to read each original file the programmer changed, and check "
+            "the output against what is really there. Review everything the team produced against the brief, the roadmap "
+            "task and AGENTS.md. Take the bug checker's and performance tester's findings into account. Find real defects "
+            "and rule breaks: a missing changelog entry, unsigned work, claims that code was tested, edits to art or hot "
+            "files. Start your answer with APPROVE or REVISE.\n\n"
+            "BRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}\n\nBUGS:\n{bugs}\n\nPERFORMANCE:\n{performance}\n\nPROJECT CONTEXT:\n{context}"
         ),
         expected_output="A verdict line (APPROVE or REVISE) followed by severity-ranked issues.",
-        inputs={"brief": brief, "code_output": code_output, "context": context},
+        inputs={"brief": brief, "code_output": code_output, "bugs": bugs, "performance": performance, "context": context},
     )
-    (run_dir / "04_review.md").write_text(review, encoding="utf-8")
+    (run_dir / "09_review.md").write_text(review, encoding="utf-8")
+
+    notes = "\n\n".join([
+        f"TEAM MANAGER BRIEF:\n{brief}",
+        f"VISIONARY:\n{ideas}",
+        f"DESIGN:\n{design}",
+        f"ART PLAN:\n{art_plan}",
+        f"ART POLISH:\n{art_notes}",
+        f"BUGS:\n{bugs}",
+        f"PERFORMANCE:\n{performance}",
+        f"BOSS REVIEW:\n{review}",
+    ])
+    archive = run_stage(
+        "archivist",
+        description=(
+            "You are the Archivist. Write a plain record of this run: the task, what each role decided, which model each "
+            "role used, the boss verdict, and one lesson for next time. Do not repeat the full code.\n\n"
+            "NOTES FROM EVERY ROLE:\n{notes}"
+        ),
+        expected_output="A short run record in plain English.",
+        inputs={"notes": notes},
+    )
+    (run_dir / "10_archive.md").write_text(archive, encoding="utf-8")
 
     # ---- Apply the work, if there is any and it follows the rules ----
     file_blocks = FILE_RE.findall(code_output)
@@ -565,8 +719,11 @@ def main():
         "### Execution status",
         "The studio did not run Godot. Please run the project in Godot 4.7.2 before merging.",
         "",
-        "### Reviewer verdict",
+        "### Boss verdict",
         review[:3000],
+        "",
+        "### Run record (archivist)",
+        archive[:2000],
         "",
         "### Models",
         signature,

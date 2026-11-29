@@ -142,6 +142,128 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.8 - 2026-11-29 - Night Shift dashboard opens as an app window
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: studio/dashboard-app, which stacks on 0.59.7 (PR #107 chain)
+- Type: patch (studio tooling under tools/studio/ and the Windows launcher; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The dashboard server was started and tested in the build sandbox: page, state, quit, and the
+refusal of unknown paths. The app window, browser detection and the no-console launch were not run on the user's PC.
+
+### Added / Changed / Fixed / Removed
+- The dashboard opens in Microsoft Edge or Chrome in app mode (no tabs or address bar), with a separate profile folder.
+  If neither is found it uses the default browser.
+- Closing the window stops the dashboard. A Quit button does the same and stops a running night shift.
+- Messages are also written to `dashboard_log.txt`, since the app has no console.
+- The studio child process starts without a console window.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_dashboard.py` | M | App window, Quit, log file, no console window |
+| `project.godot` | M | Version 0.59.8 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.8 |
+| `README.md` | M | Title shows v0.59.8 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/studio_dashboard.py`: OK.
+- Dashboard page JavaScript: `node --check`: OK.
+- Endpoint test: state 200, page 200, quit stops the server.
+- Project checks: see CI.
+
+### Open decisions
+- The app window has not been seen on Windows.
+
+
+## 0.59.7 - 2026-11-29 - Night Shift dashboard: on/off switches, live progress, step log
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: studio/full-team (0.59.6, PR #106, not yet merged)
+- Type: minor (new dashboard tool and studio switches; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The dashboard server was started in the build sandbox and its API was tested with a sample run folder:
+state, role switches, output files, path refusal, and an unknown-role refusal. The browser page was checked for JavaScript
+syntax only; it has not been seen in a browser. The studio's start and stop were not run with the AI library installed.
+
+### Added / Changed / Fixed / Removed
+- Added `tools/studio/studio_dashboard.py`, a local web page at 127.0.0.1:8765 (standard library only). It shows:
+  - Whole project: roadmap items done of total, each phase with progress, and the next open items of the phase in progress.
+  - The ten roles, each with an On/Off switch, a status (DONE, WORKING, WAITING, TROUBLE, OFF, SKIPPED, STOPPED), the
+    models in order, the latest message from that role, and its output on demand.
+  - Activity: the step log, filterable by role, and the raw studio console for errors.
+  - Recent runs: boss verdict, whether the run finished, and the pull request link.
+  - Start and Stop buttons for the studio.
+- Changed `tools/studio/nightshift_studio.py`:
+  - Reads `studio_config.json` before every role, so a switch takes effect at the next role that starts. A role switched off
+    is skipped and its output says so; the next roles still run.
+  - Writes every step message to `00_steps.txt` in the run folder, so provider failures are kept, not only shown in the console.
+- Bumped `project.godot` to 0.59.7 and `docs/roadmap.json` `about.main` to 0.59.7.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_dashboard.py` | A | Local dashboard: switches, progress, activity, runs |
+| `tools/studio/nightshift_studio.py` | M | Role switches read from config; step log written to the run folder |
+| `project.godot` | M | Version 0.59.7 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.7 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on both studio files: OK.
+- Dashboard endpoints tested with a sample run folder: state, toggle (config written), output file, path refusal, unknown role: OK.
+- Dashboard page JavaScript: `node --check`: OK. Not seen in a browser.
+- Not done: live model calls, Godot run, merge.
+
+### Open decisions
+- The dashboard stops the studio run it started if its own window is closed. Other ways of stopping are not handled yet.
+- Token counts per provider are not recorded; the dashboard shows which provider was used, not what it cost.
+
+
+## 0.59.6 - 2026-11-29 - Night Shift studio: full ten-role team
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: studio/app-0595 (0.59.5, PR #105, not yet merged)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The studio was run end to end with the AI calls replaced by stubs: every stage's prompt
+was filled from the inputs it receives, and all ten stage output files were written. No live model call was made.
+
+### Added / Changed / Fixed / Removed
+- Changed `tools/studio/nightshift_studio.py` from four roles to ten, run in this order: Team Manager, Visionary,
+  Gameplay Designer & Balancer, Art Bot, Art Polish & Coherence Manager, Programmer, Bug Checker, Performance Tester,
+  Boss Reviewer, Archivist & Antiquarian. Each stage receives the text the stages before it wrote.
+- Provider order per role follows the user's ranking. Art Bot and Art Polish orders were not specified and were
+  chosen here: Art Bot Gemini, OpenAI, Claude; Art Polish Gemini, Claude, OpenAI. The Performance Tester tries OpenAI,
+  Gemini, Claude, skipping any provider with no key.
+- The Programmer uses `PROGRAMMER_ANTHROPIC_MODEL` (default `anthropic/claude-sonnet-5-5`). The Boss Reviewer uses
+  `ANTHROPIC_MODEL` (default `anthropic/claude-opus-5-5`), so the boss is the stronger Claude.
+- Each stage writes its own file in the run folder: 01 brief to 10 archive. The draft pull request body now has the
+  boss verdict and the archivist's run record.
+- Only the Programmer's output changes files. The other roles advise; the Boss Reviewer decides what the pull request says.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/nightshift_studio.py` | M | Ten-role team, per-role models, run record |
+| `project.godot` | M | Version 0.59.6 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.6 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/nightshift_studio.py`: OK.
+- Stubbed pipeline run: all ten stages called, placeholders filled, programmer on Sonnet, boss and others on Opus, ten output files written.
+- Not done: live model calls, Godot run, merge.
+
+### Open decisions
+- Visionary, Art Bot and Art Polish provider order is a default chosen by the author, not the user's ranking.
+- The studio still does not show provider failures in the run folder (the viewer's known gap).
+
+
 ## 0.59.5 - 2026-11-29 - Night Shift Studio window: current tasks, progress and recent runs
 
 - Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
