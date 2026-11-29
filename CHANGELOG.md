@@ -174,6 +174,81 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.21 - 2026-11-29 - Night Shift studio: lean mode, new meetings, Process and Project tabs
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: 0.59.20 (PR #122, stacked on it)
+- Type: patch (studio tooling only: tools/studio, docs; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run: nothing in the game changed. The studio was run in the build sandbox against a stand-in for CrewAI
+(no real AI calls) through the full lane, the fast lane, a one-way door, a stuck night with the Andon Cord, members
+switched off, an old config and meetings held every 2 and every 7 nights; in every case the real call count matched the
+plan. The dashboard was run on that data and checked in headless Chrome. No real night shift has run on the user's PC yet.
+
+### Added / Changed / Fixed / Removed
+- Lean mode, from the research on token-efficient agents. Each saver can be switched off in the new Process tab:
+  - Slim shared brief: rules, the milestone, the current HANDOFF section and the open roadmap items with who can do them.
+    Measured on this repo: about 3,900 tokens per call instead of about 39,300. Members read other files with their tools.
+  - Cache-friendly prompts: every member gets the same persona and the shared brief first, so providers can bill the
+    repeated part as cached input. The member's own role and task follow it.
+  - Short, structured answers: the boss writes a dispatch contract (TASK, LANE, DOOR, GOAL, FILES, DONE WHEN, LEAVE TO
+    THE USER, WHY); other steps have word limits and fixed first lines (NO BUGS FOUND, FIX NEEDED, APPROVE).
+  - Fast lane: for a small, reversible fix the boss writes LANE: FAST and the night skips planning and meetings.
+  - The archivist's bug report (and the rest of the fix loop) is skipped when the bug checker finds nothing and the Godot
+    tests pass or are off. The progress total shrinks when the loop ends early.
+  - One-line memory: the archivist ends each record with a SUMMARY line; members remember earlier nights by those lines
+    (studio_memory/night_summaries.md) and keep shorter meeting notes.
+  - Cached input is counted and priced at the provider's cached share (about a tenth; Gemini a quarter). Live shows the
+    share of input billed as cached.
+  - A cost-saver model preset: Claude Sonnet instead of Opus for everyone except the Boss and the Bug Checker.
+- The round-table meetings are replaced by five short, written meeting types, each with its own name and a frequency
+  (every night, every 2nd, 3rd, 5th, 7th or 14th night) or held only when needed:
+  - Silent Read (1 call): the recorder reads the team's work and sends minutes with a conclusion for each member.
+  - Backbrief (2 calls): before the build the programmer says back what it will change; the boss answers GO or corrects.
+  - Bar Raiser (1 call): an outside member assumes the change failed and names the three likeliest reasons.
+  - Andon Cord (2 calls, only when the fix loop ends stuck): a four-line report, then SHIP-DRAFT or STOP. STOP publishes
+    nothing and leaves the work for the next night.
+  - Delphi Poll (panel + 1 calls, only for a one-way door): blind answers, merged with the minority view kept.
+  Saved round-table meetings are replaced by the new defaults. A new meeting slot: before the programmer builds.
+- Dashboard:
+  - Opens on the new Project tab, the project timelapse: every released version (from CHANGELOG.md) stacked by day,
+    the roadmap phases by date (forecasts hatched), every night shift, a today line, zoom, and what is in progress,
+    next for the team and waiting on you. Hover anything for details; click a night to open it.
+  - New Process tab: the night shift step by step in plain words, who does each step, how many AI calls, the fix loop
+    drawn as a loop with its rounds, the meetings in their slots (add, edit, frequency, on/off), the cost savers, the
+    model preset and the meeting types. Full-lane, fast-lane and pulled-meeting call counts for the next night.
+    Meetings and fix rounds moved here from Team setup.
+  - Every step of this run: hovering a step highlights it and its member, and opens a scrollable preview of its output;
+    click to open it in full.
+- Fixed B101: the dashboard only accepts changes from its own page (header, Host and Origin checks) and refuses other
+  host names on reads too.
+- Fixed B102 / Removed: tools/studio/studio_app.py, the old Tkinter window the dashboard replaced.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/team_defaults.py` | M | Meeting types and frequency, lean levers, cached pricing, cost-saver preset, plan by lane and night |
+| `tools/studio/nightshift_studio.py` | M | Slim brief, shared persona, dispatch contract, fast lane, new meetings, fix loop, one-line memory, cached tokens |
+| `tools/studio/studio_dashboard.py` | M | Project and Process tabs, step previews, timeline endpoint, B101 checks |
+| `tools/studio/studio_app.py` | D | Removed (B102) |
+| `DEVELOPMENT.md` | M | File map: studio_app.py removed |
+| `docs/BUGS.md` | M | B101 and B102 fixed |
+| `docs/roadmap.json` | M | p16-06 and p16-07 done, p16-10 lean mode, about.main |
+| `project.godot` | M | Version 0.59.21 |
+| `README.md` | M | Title shows v0.59.21 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- Studio simulation with a stand-in CrewAI (sandbox, not CI): full lane 19 calls of 20 planned (clean report skipped),
+  fast lane 7, one-way door with the Andon Cord 26 of 26, fast lane stuck 13 of 13, archivist and visionary off 15 of 15.
+- Dashboard in headless Chrome: Project, Process (edit, add, save, cost savers, preset), Team setup save keeps the
+  meetings, step preview opens and stays open while you scroll it; no page errors.
+- B101: curl against the running dashboard; see docs/BUGS.md.
+- Timeline colours checked with the dataviz palette validator on the dark panel.
+- `python3 -I tools/check_project.py`, `tools/test_ci_scope.py`, `tools/check_bug_register.py`, `tools/test_bug_register.py`.
+- Not done: a real night shift with real AI calls; Godot (nothing to run).
+
 ## 0.59.20 - 2026-11-29 - The roadmap rebuilt against the repo
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC

@@ -18,7 +18,7 @@
       "29 Nov 2026: added p16, the Night Shift studio (tooling, 0.59.3–0.59.19), so the timeline shows that work."
     ],
     "datesNote": "Future dates are planning forecasts, not agreed deadlines. The replacement monitor step inherits an unconfirmed window, not a new estimate. The 0.59.0 per-part-test reservation is released; Claude coordinates the monitor version. Only 0.60.0 (checker) remains reserved here. Later dates are not pulled forward; Steam launch has no date.",
-    "main": "0.59.20",
+    "main": "0.59.21",
     "notChecked": [
       "ChatGPT's playtest records (chatgpt.com library links) are not reachable from Claude; items that come from them are marked so.",
       "The forecast calendar is a planning assumption, not measured velocity."
@@ -26,7 +26,7 @@
     "repo": "https://github.com/123rearearcode/nighshift_real",
     "source": "ChatGPT's development roadmap (snapshot main 0.58.3 / 732a0e4), checked against the repository at main 0.58.5 and the work done in the Claude chat.",
     "title": "Nightshift roadmap",
-    "updatedAt": "2026-11-29T05:45:00Z",
+    "updatedAt": "2026-11-29T06:30:00Z",
     "live": "https://claude.ai/artifact/Q2BjGkZigwUqGzLjcE5p7C",
     "howToUpdate": "Agents: read this file before choosing work. When your PR finishes or changes a roadmap item, update that item's status/detail here in the same PR (keep ids; new items get a new id in their phase). Set about.main to the PR's version. Claude syncs this file with the live page the user edits; if they disagree, the live page wins. Latest explicit user scope decisions override stale snapshots, including the live page; carry D182–D184 into the next Claude sync. Cancelled tasks retain their ids and are excluded from active completion totals.",
     "scopeUpdatedBy": "Codex (GPT-6, model id not exposed by this session), ChatGPT Work",
@@ -1905,7 +1905,7 @@
       "id": "p16",
       "order": 8.7,
       "title": "The Night Shift studio",
-      "version": "0.59.3–0.59.19",
+      "version": "0.59.3–0.59.21",
       "state": "done",
       "start": "2026-11-29",
       "end": "2026-11-29",
@@ -1962,30 +1962,26 @@
         {
           "id": "p16-06",
           "title": "Fix B101 (Studio tooling / Security, medium)",
-          "status": "next",
+          "status": "done",
           "order": 60,
-          "detail": "The studio dashboard's POST endpoints (/api/start, /api/toggle, /api/stop, /api/quit) check neither Origin nor Host, so any web page the user visits can start a paid run that pushes a branch and opens a draft PR",
+          "detail": "Fixed in 0.59.21: the dashboard only accepts changes from its own page (a header, plus Host and Origin checks) and refuses any other host name.",
           "refs": [
             "docs/BUGS.md"
           ],
-          "who": "team",
-          "updatedAt": "2026-11-29T05:45:00Z",
-          "updatedBy": "claude",
-          "whoNote": "the team can do it by editing files and running the automated tests"
+          "updatedAt": "2026-11-29T06:30:00Z",
+          "updatedBy": "claude"
         },
         {
           "id": "p16-07",
           "title": "Fix B102 (Studio tooling, low)",
-          "status": "next",
+          "status": "done",
           "order": 70,
-          "detail": "studio_app.py still lists the old four roles; the first line from a ten-role run (e.g. visionary) raises KeyError in _set_stage inside _poll, which stops the window updating; its history reads 04_review.md, now the art plan",
+          "detail": "Fixed in 0.59.21: the old Tkinter window (studio_app.py) was removed; the dashboard replaced it.",
           "refs": [
             "docs/BUGS.md"
           ],
-          "who": "team",
-          "updatedAt": "2026-11-29T05:45:00Z",
-          "updatedBy": "claude",
-          "whoNote": "the team can do it by editing files and running the automated tests"
+          "updatedAt": "2026-11-29T06:30:00Z",
+          "updatedBy": "claude"
         },
         {
           "id": "p16-08",
@@ -2014,6 +2010,19 @@
           "updatedAt": "2026-11-29T05:45:00Z",
           "updatedBy": "claude",
           "whoNote": "the team can do it by editing files and running the automated tests"
+        },
+        {
+          "id": "p16-10",
+          "order": 100,
+          "status": "done",
+          "title": "Lean mode: cheaper night shifts, new meeting types, Process and Project tabs",
+          "detail": "0.59.21: slim shared brief, cache-friendly prompts, short structured answers, a fast lane, a skipped bug report when everything is clean, one-line memory, cached-token pricing and a cost-saver model preset. Five short meeting types (Silent Read, Backbrief, Bar Raiser, Andon Cord, Delphi Poll) with a frequency. The dashboard opens on the project timelapse; the Process tab shows and edits the work process; hovering a step previews its output.",
+          "refs": [
+            "tools/studio/team_defaults.py",
+            "tools/studio/nightshift_studio.py",
+            "tools/studio/studio_dashboard.py"
+          ],
+          "updatedAt": "2026-11-29T06:30:00Z"
         }
       ],
       "updatedAt": "2026-11-29T05:45:00Z",

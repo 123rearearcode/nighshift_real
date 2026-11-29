@@ -171,6 +171,41 @@ def macro_progress():
     return {"phases": phases, "done": done_total, "total": total}
 
 
+VERSION_RE = re.compile(r"^## (\d+\.\d+(?:\.\d+)?) - (\d{4}-\d{2}-\d{2}) - (.+)$", re.M)
+
+
+def timeline():
+    """The project timelapse: roadmap phases with their dates, every released version, and every night shift."""
+    data = read_json(ROADMAP) or {}
+    phases = []
+    for phase in sorted(data.get("phases", []), key=lambda p: p.get("order", 0)):
+        items = [i for i in phase.get("items", []) if i.get("status") != "cancelled"]
+        phases.append({
+            "id": phase.get("id", ""), "title": phase.get("title", ""), "state": phase.get("state", ""),
+            "version": phase.get("version", ""), "start": phase.get("start"), "end": phase.get("end"),
+            "forecast": bool(phase.get("forecast")), "summary": phase.get("summary", ""), "gate": phase.get("gate", ""),
+            "done": sum(1 for i in items if i.get("status") == "done"), "total": len(items),
+            "open": [{"id": i.get("id"), "title": i.get("title", ""), "who": i.get("who", ""), "status": i.get("status", ""),
+                      "note": i.get("whoNote", "")} for i in sorted(items, key=lambda i: i.get("order", 0))
+                     if i.get("status") != "done"],
+        })
+    versions = [{"version": v, "date": d, "title": t.strip()} for v, d, t in VERSION_RE.findall(read_text(PROJECT_ROOT / "CHANGELOG.md"))]
+    nights = []
+    for run in all_runs():
+        state = read_json(run / "run_state.json") or {}
+        nights.append({"run": run.name, "date": f"{run.name[:4]}-{run.name[4:6]}-{run.name[6:8]}",
+                       "status": run_status(state) if state else "old", "task": state.get("task", ""),
+                       "outcome": state.get("outcome", ""), "version": state.get("version", ""),
+                       "lane": state.get("lane", ""), "usd": state.get("spent_usd", 0.0)})
+    return {"phases": phases, "versions": versions, "nights": nights, "today": time.strftime("%Y-%m-%d"),
+            "main": project_version(), "decisions": len(data.get("decisions", [])),
+            "updated": (data.get("about") or {}).get("updatedAt", "")}
+
+
+def next_night():
+    return sum(1 for r in all_runs() if RUN_RE.fullmatch(r.name)) + 1
+
+
 def run_summary(run):
     state = read_json(run / "run_state.json")
     verdict = ""
@@ -297,9 +332,12 @@ def build_state():
         "planned": (state or {}).get("planned_steps", 0),
         "steps": [{k: s.get(k) for k in ("n", "role", "title", "status", "provider", "file", "started", "ended",
                                          "tokens_in", "tokens_out", "cost", "prompt", "estimated", "ai", "detail",
-                                         "requests")} for s in steps],
+                                         "requests", "cached", "kind")} for s in steps],
         "spent_usd": (state or {}).get("spent_usd", 0.0), "spent_tokens": (state or {}).get("spent_tokens", 0),
         "spent_requests": (state or {}).get("spent_requests", 0),
+        "spent_cached": (state or {}).get("spent_cached", 0), "spent_input": (state or {}).get("spent_input", 0),
+        "lane": (state or {}).get("lane", ""), "door": (state or {}).get("door", ""), "night": (state or {}).get("night", 0),
+        "lean": (state or {}).get("lean", []),
         "budget_usd": (state or {}).get("budget_usd", 0.0), "budget_tokens": (state or {}).get("budget_tokens", 0),
         "unpriced": (state or {}).get("unpriced_models", []),
         "current": current,
@@ -566,7 +604,9 @@ def config_payload():
     return {
         "team": team, "settings": settings, "order": td.order(team), "builtin": td.ROLE_ORDER, "limits": td.LIMITS,
         "prompts": td.ROLE_PROMPTS, "providers": td.PROVIDERS, "labels": td.PROVIDER_LABELS,
-        "phases": td.PHASES, "when": td.MEETING_WHEN, "styles": td.MEETING_STYLES, "max_custom": td.MAX_CUSTOM,
+        "phases": td.PHASES, "when": td.MEETING_WHEN, "meeting_types": td.MEETING_TYPES, "triggers": td.TRIGGERS,
+        "lean_levers": td.LEAN_LEVERS, "cost_saver": td.COST_SAVER, "meeting_defaults": td.DEFAULT_MEETINGS,
+        "max_custom": td.MAX_CUSTOM,
         "max_meetings": td.MAX_MEETINGS, "plan": td.plan_count(team, settings), "godot_when": td.GODOT_WHEN,
         "suites": [f"{f}|{n}" for f, n in gt.list_suites(PROJECT_ROOT)],
         # what each member actually uses now, and what a blank box would mean
@@ -625,6 +665,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         global LAST_SEEN
+        if self.headers.get("Host", "") not in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}:   # B101: no DNS rebinding
+            return self._json({"error": "Refused: wrong host."}, 403)
         url = urlparse(self.path)
         query = parse_qs(url.query)
         if url.path == "/":
@@ -638,6 +680,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"records": usage_records(), "today": time.strftime("%Y-%m-%d")})
         if url.path == "/api/orders":
             return self._json({"text": read_text(ORDERS)})
+        if url.path == "/api/timeline":
+            return self._json(timeline())
         if url.path == "/api/run":
             name = query.get("run", [""])[0]
             state = read_json(RUNS_DIR / name / "run_state.json") if RUN_RE.fullmatch(name) else None
@@ -650,14 +694,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, text, "text/plain; charset=utf-8")
         self._json({"error": "not found"}, 404)
 
+    def not_from_dashboard(self):
+        """B101: refuse changes that do not come from the dashboard's own page. Another web page open in the browser
+        could otherwise post to 127.0.0.1 (start a night shift, change keys or settings)."""
+        hosts = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+        if self.headers.get("Host", "") not in hosts:
+            return "Refused: wrong host."
+        origin = self.headers.get("Origin")
+        if origin and origin not in {f"http://{h}" for h in hosts}:
+            return "Refused: the request did not come from the dashboard."
+        if self.headers.get("X-Night-Shift") != "1":
+            return "Refused: the request did not come from the dashboard."
+        return ""
+
     def do_POST(self):
         global BYE_AT
         path = urlparse(self.path).path
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
-        if path == "/api/bye":
+        if path == "/api/bye":   # sent by the closing window (no custom header possible); it only starts the idle timer
             BYE_AT = time.time()
             return self._json({"ok": True})
+        refusal = self.not_from_dashboard()
+        if refusal:
+            return self._json({"error": refusal}, 403)
         if path == "/api/quit":
             self._json({"message": "Dashboard closed. A running night shift keeps going."})
             return shutdown_dashboard("Quit was pressed")
@@ -714,8 +774,14 @@ class Handler(BaseHTTPRequestHandler):
                                "config": config_payload()})
         if path == "/api/plan":
             team, settings = td.normalise(body)
-            return self._json({"steps": td.plan_count(team, settings), "parts": td.plan_breakdown(team, settings),
-                               "meetings": [td.meeting_calls(team, m) for m in settings["meetings"]]})
+            night = next_night()
+            parts = td.plan_breakdown(team, settings, "full", night)
+            return self._json({"steps": td.plan_count(team, settings, "full", night, False), "parts": parts,
+                               "pulled": parts["meetings when pulled"], "night": night,
+                               "fast": td.plan_count(team, settings, "fast", night, False),
+                               "fast_parts": td.plan_breakdown(team, settings, "fast", night),
+                               "meetings": [td.meeting_calls(team, m) for m in settings["meetings"]],
+                               "due": [td.meeting_held(m, night) for m in settings["meetings"]]})
         if path == "/api/godot/check":
             try:
                 version = gt.godot_version(str(body.get("path", "")).strip().strip('"'))
@@ -900,6 +966,80 @@ PAGE = r"""<!DOCTYPE html>
   .drawer h2 { font-size:11.5px; text-transform:uppercase; letter-spacing:.07em; color:var(--dim); margin:6px 0 8px; font-weight:600; }
   .kv { display:grid; grid-template-columns: 130px 1fr; gap:4px 10px; margin-bottom:12px; }
   .kv div:nth-child(odd) { color:var(--dim); }
+  /* steps: hover highlight and file preview */
+  .steps li.hov, .steps li:hover { background:rgba(79,157,251,.10); }
+  .steps li[data-file] { cursor:pointer; }
+  .card.hl { border-color:var(--work); box-shadow:0 0 0 1px rgba(79,157,251,.35); }
+  .peek { position:fixed; z-index:25; width:520px; max-height:min(380px, 60vh); display:none; flex-direction:column;
+          background:#0d0f13; border:1px solid #2c4f80; border-radius:9px; box-shadow:0 10px 28px rgba(0,0,0,.55); }
+  .peek.on { display:flex; }
+  .peek .ph { display:flex; gap:8px; align-items:center; padding:7px 10px; border-bottom:1px solid var(--line); font-size:12px; }
+  .peek .ph b { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .peek pre { border:0; border-radius:0 0 9px 9px; overflow:auto; flex:1; font-size:11.5px; }
+  /* project timelapse */
+  .ptiles { grid-template-columns: repeat(5, minmax(0,1fr)); margin-bottom:14px; }
+  @media (max-width: 1000px) { .ptiles { grid-template-columns: repeat(2, minmax(0,1fr)); } }
+  .tl { position:relative; overflow-x:auto; overflow-y:hidden; border:1px solid var(--line); border-radius:8px; background:#14171d; }
+  .tl-in { position:relative; }
+  .tl-row { position:absolute; left:0; right:0; border-top:1px solid #222731; }
+  .tl-lab { position:sticky; left:0; z-index:3; display:inline-block; font-size:11px; color:var(--dim); background:#14171d; padding:2px 8px 2px 8px;
+            border-right:1px solid var(--line); text-transform:uppercase; letter-spacing:.06em; }
+  .tl-tick { position:absolute; top:0; font-size:10.5px; color:var(--dim); border-left:1px solid #262b35; height:100%; padding-left:3px; white-space:nowrap; }
+  .tl-tick.month { color:var(--text); border-left-color:#3a4150; }
+  .tl-today { position:absolute; top:0; bottom:0; width:0; border-left:2px solid #e3c35a; z-index:2; }
+  .tl-today span { position:absolute; bottom:3px; left:4px; font-size:10.5px; color:#e3c35a; white-space:nowrap; }
+  .tl-ver { position:absolute; width:calc(var(--day) - 4px); border-radius:2px; background:#9887ef; }
+  .tl-ver:hover, .tl-night:hover, .tl-ph:hover { filter:brightness(1.25); }
+  .tl-count { position:absolute; font-size:10px; color:var(--dim); text-align:center; }
+  .tl-ph { position:absolute; height:20px; border-radius:4px; font-size:11px; line-height:20px; padding:0 6px; white-space:nowrap; overflow:hidden;
+           text-overflow:ellipsis; color:#0d0f13; font-weight:600; cursor:default; }
+  .tl-ph.done { background:#00a888; } .tl-ph.next { background:#338ced; }
+  .tl-ph.planned, .tl-ph.later { background:transparent; border:1.5px dashed #5f6676; color:var(--dim); font-weight:500; }
+  .tl-ph.fc { background-image:repeating-linear-gradient(135deg, rgba(255,255,255,.18) 0 4px, transparent 4px 9px); }
+  .tl-night { position:absolute; width:10px; height:10px; border-radius:50%; background:#e76624; box-shadow:0 0 0 2px #14171d; }
+  .tl-night.ok { background:#e76624; } .tl-night.no { background:transparent; border:2px solid #e76624; }
+  .legend { display:flex; flex-wrap:wrap; gap:14px; font-size:11.5px; color:var(--dim); margin-top:8px; }
+  .legend i { display:inline-block; width:12px; height:10px; border-radius:2px; margin-right:5px; vertical-align:-1px; }
+  .pbottom { grid-template-columns: minmax(0,1.2fr) minmax(0,1fr) minmax(0,1fr); margin-top:14px; }
+  @media (max-width: 1100px) { .pbottom { grid-template-columns: 1fr; } }
+  .item { padding:6px 0; border-bottom:1px solid var(--line); font-size:12.5px; }
+  .item .id { color:var(--dim); font-variant-numeric:tabular-nums; margin-right:6px; }
+  .item small { display:block; color:var(--dim); }
+  /* process */
+  .ptop { grid-template-columns: repeat(4, minmax(0,1fr)); margin-bottom:14px; }
+  @media (max-width: 900px) { .ptop { grid-template-columns: repeat(2, minmax(0,1fr)); } }
+  .flow { display:flex; flex-direction:column; gap:0; }
+  .stage { display:grid; grid-template-columns: 34px minmax(0,1fr) auto; gap:10px; align-items:start; background:var(--bg); border:1px solid var(--line);
+           border-radius:9px; padding:10px 12px; }
+  .stage .num { width:26px; height:26px; border-radius:50%; background:var(--panel2); border:1px solid var(--line); display:flex; align-items:center;
+                justify-content:center; font-weight:600; }
+  .stage .sh { font-weight:600; font-size:14px; }
+  .stage .sx { color:var(--dim); margin-top:2px; }
+  .stage .calls { color:var(--dim); font-variant-numeric:tabular-nums; white-space:nowrap; text-align:right; }
+  .stage.fastskip .sh::after { content:"skipped in the fast lane"; margin-left:8px; font-size:10.5px; font-weight:500; padding:1px 7px; border-radius:99px;
+                               border:1px solid #6b5a1f; color:#e3c35a; vertical-align:2px; }
+  .who { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
+  .who .chip.off { text-decoration:line-through; opacity:.6; }
+  .loop { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px; }
+  .loop .box { max-width:240px; background:var(--panel2); border:1px solid var(--line); border-radius:7px; padding:5px 9px; font-size:12px; }
+  .loop .box small { display:block; color:var(--dim); font-size:11px; }
+  .loop .arr { color:var(--dim); }
+  .slot { margin:0 0 0 16px; padding:8px 0 8px 22px; border-left:2px dashed #3a4150; }
+  .slot .sl { font-size:11px; color:var(--dim); text-transform:uppercase; letter-spacing:.06em; margin-bottom:4px; }
+  .mcard { display:flex; flex-wrap:wrap; align-items:center; gap:8px; background:#171a21; border:1px solid #33405a; border-radius:8px; padding:7px 10px; margin-bottom:6px; }
+  .mcard.off { opacity:.5; border-style:dashed; }
+  .mcard .mn { font-weight:600; }
+  .mcard .mt { font-size:11px; color:#8cbcff; }
+  .mcard .mf { font-size:11.5px; color:var(--dim); flex:1; min-width:160px; }
+  .slot button.add { font-size:12px; padding:3px 9px; }
+  .pgrid { grid-template-columns: minmax(0,1.6fr) minmax(0,1fr); }
+  @media (max-width: 1100px) { .pgrid { grid-template-columns: 1fr; } }
+  .lever { display:grid; grid-template-columns: 34px minmax(0,1fr); gap:8px; padding:7px 0; border-bottom:1px solid var(--line); }
+  .lever b { display:block; font-size:12.5px; }
+  .lever span { color:var(--dim); font-size:12px; }
+  .mtype { padding:8px 0; border-bottom:1px solid var(--line); }
+  .mtype b { font-size:13px; } .mtype small { display:block; color:var(--dim); }
+  .dirty { color:var(--trouble); }
 </style>
 </head>
 <body>
@@ -914,7 +1054,9 @@ PAGE = r"""<!DOCTYPE html>
   <button id="quitBtn">Quit</button>
 </header>
 <nav>
-  <button data-tab="live" class="on">Live</button>
+  <button data-tab="project" class="on">Project</button>
+  <button data-tab="live">Live</button>
+  <button data-tab="process">Process</button>
   <button data-tab="setup">Team setup</button>
   <button data-tab="runs">Runs</button>
   <button data-tab="reports">The boss</button>
@@ -922,7 +1064,62 @@ PAGE = r"""<!DOCTYPE html>
 </nav>
 <div id="banner" class="banner"></div>
 
-<div id="tab-live" class="tab on">
+<div id="tab-project" class="tab on">
+  <div class="grid ptiles" id="pTiles"></div>
+  <section>
+    <h2>Project timelapse <span class="muted" style="text-transform:none;letter-spacing:0">· from the roadmap, the changelog and the night shifts · hover for details</span></h2>
+    <div class="row" style="margin-bottom:8px">
+      <div class="seg" id="tlZoom"><button data-z="12">Months</button><button data-z="34" class="on">Weeks</button><button data-z="90">Days</button></div>
+      <button id="tlToday">Go to today</button>
+      <span class="spacer"></span><span class="muted" id="tlNote"></span>
+    </div>
+    <div class="tl" id="tl"><div class="tl-in" id="tlIn"></div></div>
+    <div class="legend">
+      <span><i style="background:#9887ef"></i>a released version (one block each)</span>
+      <span><i style="background:#00a888"></i>phase done</span><span><i style="background:#338ced"></i>phase in progress</span>
+      <span><i style="border:1.5px dashed #5f6676"></i>phase planned</span>
+      <span><i style="background:#338ced;background-image:repeating-linear-gradient(135deg, rgba(255,255,255,.3) 0 3px, transparent 3px 7px)"></i>dates are a forecast</span>
+      <span><i style="background:#e76624;border-radius:50%;width:10px"></i>night shift that opened a PR</span>
+      <span><i style="border:2px solid #e76624;border-radius:50%;width:10px;height:10px"></i>other night shift</span>
+      <span><i style="background:#e3c35a;width:3px"></i>today</span>
+    </div>
+  </section>
+  <div class="grid pbottom">
+    <section><h2>In progress now</h2><div id="pNow"></div></section>
+    <section><h2>Next for the team</h2><div id="pTeam" class="scroll" style="max-height:360px"></div></section>
+    <section><h2>Waiting on you</h2><div id="pYou" class="scroll" style="max-height:360px"></div></section>
+  </div>
+</div>
+
+<div id="tab-process" class="tab">
+  <div class="grid ptop" id="procTiles"></div>
+  <div class="grid pgrid">
+    <section>
+      <h2>The work process, step by step</h2>
+      <div class="muted" style="margin-bottom:10px">One night shift, top to bottom. Each step is one or more AI calls, one at a time. Meetings sit
+        between the steps: add one with <b>Add a meeting here</b>, click a meeting to change it. Members are switched on and off in Team setup or on Live.</div>
+      <div id="flow" class="flow"></div>
+      <div class="row" style="margin-top:14px">
+        <button id="saveProcess" class="primary">Save the process</button><span class="muted" id="processNote"></span>
+      </div>
+    </section>
+    <div>
+      <section style="margin-bottom:14px">
+        <h2>Cost savers</h2>
+        <div id="levers"></div>
+        <h2 style="margin-top:14px">Models</h2>
+        <div id="preset"></div>
+      </section>
+      <section>
+        <h2>Meeting types</h2>
+        <div class="muted" style="margin-bottom:6px">Short, written meetings instead of round tables. Each is one to a few AI calls.</div>
+        <div id="mtypes"></div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<div id="tab-live" class="tab">
   <div class="grid live-top">
     <section>
       <h2>Tonight's night shift</h2>
@@ -1001,14 +1198,8 @@ PAGE = r"""<!DOCTYPE html>
           <option value="9">All the way up: every supervisor above sees it</option>
         </select>
         <div class="hint">How far up the hierarchy a finished piece of work travels.</div></div>
-      <div class="field"><label for="fix">Bug-fix rounds</label>
-        <select id="fix"><option value="0">0: no fix round</option><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
-        <div class="hint">After the first build, how many times the archivist can send bugs back to the programmer.</div></div>
-      <h2 style="margin-top:18px">Meetings</h2>
-      <div class="muted" style="margin-bottom:8px">The host opens with a question for each attendee. The recorder (the archivist by default)
-        writes minutes with precise conclusions for each member's area and sends them out; then the meeting reconvenes on the minutes.</div>
-      <div id="meetings"></div>
-      <div class="row" style="margin:6px 0 4px"><button id="addMeeting">Add a meeting</button></div>
+      <div class="muted" style="margin:4px 0 0">The work process (steps, the fix loop, meetings and cost savers) is set in the
+        <button class="link" id="toProcess">Process</button> tab.</div>
       <h2 style="margin-top:18px">Models and reliability</h2>
       <div class="field"><label for="mAnthropic">Claude model</label><input type="text" id="mAnthropic" class="wide">
         <div class="hint">Used by every member unless it has its own. Leave empty for the default shown in grey.</div></div>
@@ -1040,8 +1231,7 @@ PAGE = r"""<!DOCTYPE html>
       <div class="field"><label for="openPr">At the end of a night shift</label>
         <select id="openPr"><option value="1">Apply the change and open a draft pull request</option><option value="0">Keep the change in the run folder only</option></select></div>
       <div class="field"><label for="handoff">HANDOFF.md read by everyone</label><input type="number" id="handoff" min="2000" max="200000" step="1000" style="width:110px">
-        <div class="hint">Characters. More gives the team more history and costs more per call.</div></div>
-      <div class="field"><label for="words">Longest meeting answer (words)</label><input type="number" id="words" min="30" max="500" style="width:90px"></div>
+        <div class="hint">Characters. Only used when the slim shared brief (Process, cost savers) is off; the slim brief reads just the current HANDOFF section.</div></div>
       <div class="field"><label for="bullets">Most conclusions per member in minutes</label><input type="number" id="bullets" min="3" max="30" style="width:90px"></div>
       <div class="field"><label for="refresh">Dashboard refresh (seconds)</label><input type="number" id="refresh" min="1" max="30" style="width:90px"></div>
       <h2 style="margin-top:18px">Members</h2>
@@ -1068,8 +1258,7 @@ PAGE = r"""<!DOCTYPE html>
     <h2>Hierarchy <span class="muted" style="text-transform:none;letter-spacing:0">· click a member to edit it · changes show here before you save</span></h2>
     <div id="tree" class="org"></div>
     <div class="row muted" style="font-size:11.5px;gap:14px">
-      <span><span class="chip gold">★ picks the task</span> reports to you</span><span><span class="chip blue">hosts</span> asks in a meeting</span>
-      <span><span class="chip violet">records</span> writes the minutes</span><span>dashed = switched off</span><span>violet border = a member you added</span>
+      <span><span class="chip gold">★ picks the task</span> reports to you</span><span><span class="chip blue">meets</span> takes part in meetings</span><span>dashed = switched off</span><span>violet border = a member you added</span>
     </div>
   </section>
 </div>
@@ -1122,6 +1311,7 @@ PAGE = r"""<!DOCTYPE html>
 </div>
 
 <div id="tip" class="tip"></div>
+<div id="peek" class="peek"><div class="ph"><b id="peekTitle"></b><button class="link" id="peekOpen">Open in full</button></div><pre id="peekText"></pre></div>
 
 <div id="drawerBack" class="drawer-back"></div>
 <div id="drawer" class="drawer">
@@ -1162,7 +1352,7 @@ const STATUS_WORDS = {running: "Running", starting: "Starting", finished: "Finis
                       lost: "Stopped unexpectedly", none: "No runs yet", old: "Old run", budget: "Budget reached"};
 
 async function api(path, body) {
-  const opts = body === undefined ? {cache: "no-store"} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  const opts = body === undefined ? {cache: "no-store"} : {method: "POST", headers: {"Content-Type": "application/json", "X-Night-Shift": "1"}, body: JSON.stringify(body)};
   const r = await fetch(path, opts);
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || "Something went wrong.");
@@ -1226,6 +1416,7 @@ function stepRow(s, run) {
   if (s.prompt) { const b = el("button", "link", "Instructions"); b.title = "What this member was asked"; b.onclick = () => showFile(run, s.prompt, "Instructions: " + s.title); acts.append(b); }
   if (s.file) { const b = el("button", "link", "Output"); b.onclick = () => showFile(run, s.file, s.title); acts.append(b); }
   li.append(acts);
+  hoverable(li, s, run);
   return li;
 }
 
@@ -1255,7 +1446,8 @@ function render() {
   const aiSteps = S.steps.filter((s) => s.ai !== false && !["skipped", "reused"].includes(s.status));
   const done = aiSteps.filter((s) => s.status !== "running").length;
   const reused = S.steps.filter((s) => s.status === "reused").length;
-  $("nowRun").textContent = S.run ? "Run " + S.run + " · " + (STATUS_WORDS[S.status] || S.status) + (S.message ? " · " + S.message : "") : "No night shift has run yet. Press Start.";
+  const lane = [S.night ? "night " + S.night : "", S.lane ? S.lane + " lane" : "", S.door === "one-way" ? "one-way door" : ""].filter(Boolean).join(" · ");
+  $("nowRun").textContent = S.run ? "Run " + S.run + (lane ? " · " + lane : "") + " · " + (STATUS_WORDS[S.status] || S.status) + (S.message ? " · " + S.message : "") : "No night shift has run yet. Press Start.";
   $("nowTask").textContent = S.task || (live ? "The boss is choosing tonight's task..." : "");
   $("nowBar").style.width = (S.planned ? Math.min(100, Math.round(100 * done / S.planned)) : 0) + "%";
   const extra = reused ? " " + reused + " steps reused from the night it continues." : "";
@@ -1277,6 +1469,7 @@ function render() {
   if (S.budget_tokens) cap.push("token limit " + S.budget_tokens.toLocaleString());
   $("nowMoney").textContent = S.run ? "Spent so far: $" + (S.spent_usd || 0).toFixed(2) + " · " + (S.spent_tokens || 0).toLocaleString() + " tokens · " +
     (S.spent_requests || 0).toLocaleString() + " API requests" +
+    (S.spent_input ? " · " + Math.round(100 * (S.spent_cached || 0) / S.spent_input) + "% of input billed as cached" : "") +
     (cap.length ? " (" + cap.join(", ") + ")" : " (no budget set)") + (S.unpriced.length ? " · no price for " + S.unpriced.join(", ") : "") : "";
 
   // macro
@@ -1310,7 +1503,7 @@ function render() {
   if (changed("team", S.roles.map((r) => [r.key, r.status, r.enabled, r.last_line, r.chain, r.spent]))) {
     const box = $("team"); box.replaceChildren();
     for (const r of S.roles) {
-      const c = el("div", "card" + (r.enabled ? "" : " off"));
+      const c = el("div", "card" + (r.enabled ? "" : " off")); c.dataset.role = r.key;
       const top = el("div", "top");
       const sw = el("label", "switch"); sw.title = r.enabled ? "Switch off" : "Switch on";
       const box2 = el("input"); box2.type = "checkbox"; box2.checked = r.enabled;
@@ -1433,17 +1626,15 @@ function drawSetup() {
   const t = CFG.team, s = CFG.settings, order = CFG.order;
   options($("lead"), roleItems(), s.lead);
   $("reach").value = String(s.report_reach >= 4 ? 9 : s.report_reach);
-  $("fix").value = String(s.fix_rounds);
   for (const [id, p] of [["mAnthropic", "anthropic"], ["mOpenai", "openai"], ["mGemini", "gemini"], ["mMistral", "mistral"]]) {
     $(id).value = s.models[p] || ""; $(id).placeholder = CFG.team_defaults[p];
   }
   options($("retries"), [1, 2, 3, 4, 5].map((n) => [String(n), String(n)]), String(s.retries));
   $("delay").value = s.retry_delay; $("openPr").value = s.open_pr ? "1" : "0"; $("handoff").value = s.handoff_chars;
-  $("words").value = s.answer_words; $("bullets").value = s.relay_bullets; $("refresh").value = s.refresh_seconds;
+  $("bullets").value = s.relay_bullets; $("refresh").value = s.refresh_seconds;
   $("godotPath").value = s.godot_path || ""; options($("godotWhen"), Object.entries(CFG.godot_when), s.godot_when);
   $("godotSuites").value = s.godot_suites || ""; $("godotTimeout").value = s.godot_timeout;
   $("godotSuitesHint").textContent = "Empty = all " + CFG.suites.length + " required suites. Or a comma list, e.g. test_laptops, Day 1. Each round of all suites takes several minutes.";
-  drawMeetings();
   // members
   const body = $("members"); body.replaceChildren();
   const provItems = CFG.providers.map((p) => [p, CFG.labels[p]]);
@@ -1498,35 +1689,6 @@ function drawSetup() {
   for (const n of document.querySelectorAll("#tab-setup select, #tab-setup input, #tab-setup textarea")) { n.removeEventListener("change", preview); n.addEventListener("change", preview); }
   preview();
 }
-function drawMeetings() {
-  const box = $("meetings"); box.replaceChildren();
-  const s = CFG.settings;
-  s.meetings.forEach((m, i) => {
-    const card = el("div", "meet"); card.dataset.i = i;
-    const head = el("div", "row");
-    const name = el("input"); name.type = "text"; name.value = m.name; name.className = "m-name"; name.style.flex = "1"; name.maxLength = 60;
-    const onL = el("label", "row"); const on = el("input"); on.type = "checkbox"; on.checked = m.enabled; on.className = "m-on"; onL.append(on, el("span", "", "held"));
-    const calls = el("span", "muted m-calls");
-    const del = el("button", "link", "Remove"); del.style.color = "var(--fail)";
-    del.onclick = () => { syncFromForm(); CFG.settings.meetings.splice(i, 1); drawSetup(); };
-    head.append(name, onL, calls, del);
-    card.append(head);
-    const field = (label, node) => { const f = el("div", "field"); f.append(el("label", "", label), node); card.append(f); return node; };
-    const when = el("select", "m-when"); options(when, Object.entries(CFG.when), m.when); field("When", when);
-    const host = el("select", "m-host"); options(host, roleItems(), m.host); field("Host (asks)", host);
-    const rec = el("select", "m-rec"); options(rec, [["", "nobody: the host records"], ...roleItems()], m.recorder || ""); field("Recorder (minutes)", rec);
-    const style = el("select", "m-style"); options(style, Object.entries(CFG.styles), m.style); field("Structure", style);
-    const recon = el("select", "m-recon"); options(recon, [["0", "no: minutes are final"], ["1", "once"], ["2", "twice"]], String(m.reconvene)); field("Reconvene on the minutes", recon);
-    const att = el("div", "checks m-att");
-    for (const k of CFG.order) { const l = el("label"); const c = el("input"); c.type = "checkbox"; c.value = k; c.checked = m.attendees.includes(k); l.append(c, roleTitle(k)); att.append(l); }
-    field("Who attends (none ticked = everyone)", att);
-    const agenda = el("textarea"); agenda.className = "m-agenda"; agenda.value = m.agenda || ""; agenda.maxLength = 1500; agenda.style.minHeight = "54px";
-    agenda.placeholder = "Agenda, for example: risks in tonight's change; what each member does next.";
-    field("Agenda", agenda);
-    box.append(card);
-  });
-  $("addMeeting").disabled = s.meetings.length >= CFG.max_meetings;
-}
 function drawKeys() {
   for (const td of document.querySelectorAll(".keystate")) {
     const ok = CFG.keys[td.dataset.p];
@@ -1544,15 +1706,12 @@ function collect() {
                 budget_usd: Number(tr.querySelector(".bud").value || 0), budget_tokens: Number(tr.querySelector(".tok").value || 0)});
   }
   for (const k of Object.keys(CFG.team)) if (!roles[k]) roles[k] = CFG.team[k];
-  const meetings = [...document.querySelectorAll("#meetings .meet")].map((c) => ({
-    name: c.querySelector(".m-name").value.trim(), enabled: c.querySelector(".m-on").checked, when: c.querySelector(".m-when").value,
-    host: c.querySelector(".m-host").value, recorder: c.querySelector(".m-rec").value, style: c.querySelector(".m-style").value,
-    reconvene: Number(c.querySelector(".m-recon").value), agenda: c.querySelector(".m-agenda").value.trim(),
-    attendees: [...c.querySelectorAll(".m-att input:checked")].map((x) => x.value)}));
-  return {roles, settings: {lead: $("lead").value, report_reach: Number($("reach").value), fix_rounds: Number($("fix").value), meetings,
+  // the work process (fix rounds, meetings, cost savers) is edited in the Process tab, straight in CFG.settings
+  return {roles, settings: {lead: $("lead").value, report_reach: Number($("reach").value), fix_rounds: CFG.settings.fix_rounds,
+          meetings: CFG.settings.meetings, lean: CFG.settings.lean,
           models: {anthropic: $("mAnthropic").value.trim(), openai: $("mOpenai").value.trim(), gemini: $("mGemini").value.trim(), mistral: $("mMistral").value.trim()},
           retries: Number($("retries").value), retry_delay: Number($("delay").value), open_pr: $("openPr").value === "1",
-          handoff_chars: Number($("handoff").value), answer_words: Number($("words").value), relay_bullets: Number($("bullets").value),
+          handoff_chars: Number($("handoff").value), answer_words: CFG.settings.answer_words, relay_bullets: Number($("bullets").value),
           refresh_seconds: Number($("refresh").value),
           godot_path: $("godotPath").value.trim(), godot_when: $("godotWhen").value, godot_suites: $("godotSuites").value.trim(),
           godot_timeout: Number($("godotTimeout").value),
@@ -1571,10 +1730,10 @@ function preview() {
       const d = await api("/api/plan", c);
       CFG.plan = d.steps;
       const parts = Object.entries(d.parts).filter(([, n]) => n).map(([k, n]) => k + " " + n).join(" · ");
-      $("cost").replaceChildren(el("div", "", "Up to " + d.steps + " AI calls per night shift."), el("div", "muted", parts),
+      $("cost").replaceChildren(el("div", "", "Up to " + d.steps + " AI calls per night shift (" + d.fast + " in the fast lane, +" + d.pulled +
+        " if a meeting is pulled)."), el("div", "muted", parts),
         el("div", "muted", "Switched-off members, meetings they cannot hold and steps that cannot happen are not counted. A fix round " +
           "that is not needed, or a member over its budget, makes it fewer. Each call is at least one API request; a member reading files makes more. Godot tests are not AI calls."));
-      document.querySelectorAll("#meetings .meet").forEach((card, i) => { const n = card.querySelector(".m-calls"); if (n) n.textContent = (d.meetings[i] || 0) + ((d.meetings[i] || 0) === 1 ? " call" : " calls"); });
     } catch (e) {}
   }, 250);
 }
@@ -1592,10 +1751,8 @@ function drawOrg(roles, s) {
     if (r.does || r.task) box.append(el("div", "d", (r.does || r.task).slice(0, 90)));
     const chips = el("div", "chips");
     if (k === s.lead) chips.append(el("span", "chip gold", "★ picks the task"));
-    const hosts = s.meetings.filter((m) => m.enabled && m.host === k).map((m) => m.name);
-    const recs = s.meetings.filter((m) => m.enabled && (m.recorder || m.host) === k).map((m) => m.name);
-    if (hosts.length) chips.append(el("span", "chip blue", "hosts " + hosts.length));
-    if (recs.length) chips.append(el("span", "chip violet", "records " + recs.length));
+    const meets = s.meetings.filter((m) => m.enabled && Object.values(m.members || {}).flat().includes(k));
+    if (meets.length) { const c = el("span", "chip blue", "meets " + meets.length); c.title = meets.map((m) => m.name).join(", "); chips.append(c); }
     chips.append(el("span", "chip", r.providers.map((p) => CFG.labels[p]).slice(0, 2).join(" › ") + (r.providers.length > 2 ? " ›…" : "")));
     if (r.budget_usd) chips.append(el("span", "chip", "$" + r.budget_usd + "/shift"));
     if (live[k] && ["WORKING", "TROUBLE"].includes(live[k])) chips.append(el("span", "pill " + live[k], live[k]));
@@ -1825,7 +1982,9 @@ setInterval(() => { if ($("tab-usage").classList.contains("on")) loadUsage(); },
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => {
   for (const x of document.querySelectorAll("nav button")) x.classList.toggle("on", x === b);
   for (const t of document.querySelectorAll(".tab")) t.classList.toggle("on", t.id === "tab-" + b.dataset.tab);
-  if (b.dataset.tab === "setup") loadSetup();
+  if (b.dataset.tab === "setup") { if (CFG && processDirty) drawSetup(); else loadSetup(); }
+  if (b.dataset.tab === "process") loadProcess();
+  if (b.dataset.tab === "project") loadProject();
   if (b.dataset.tab === "usage") loadUsage();
   if (b.dataset.tab === "live" || b.dataset.tab === "setup") drawn.team = null;
 };
@@ -1860,7 +2019,7 @@ $("stopBtn").onclick = () => act("/api/stop");
 $("killBtn").onclick = () => { if (confirm("Stop the night shift immediately? The step it is on is lost.")) act("/api/kill"); };
 $("quitBtn").onclick = async () => {
   if (!confirm("Close the dashboard? A running night shift keeps going.")) return;
-  try { await fetch("/api/quit", {method: "POST"}); } catch (e) {}
+  try { await fetch("/api/quit", {method: "POST", headers: {"X-Night-Shift": "1"}}); } catch (e) {}
   document.body.replaceChildren(el("p", "muted", "The dashboard is closed. You can close this window."));
 };
 $("filter").onchange = () => { filterValue = $("filter").value; drawn.activity = null; render(); };
@@ -1883,15 +2042,424 @@ async function sendChat() {
 }
 $("chatSend").onclick = sendChat;
 $("chatText").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); } });
-$("addMeeting").onclick = () => {
-  syncFromForm();
-  CFG.settings.meetings.push({name: "New meeting", when: "after_planning", host: "visionary", recorder: "archivist", attendees: [],
-                              style: "round_table", reconvene: 1, agenda: "", enabled: true});
-  drawSetup();
-};
 window.addEventListener("pagehide", () => navigator.sendBeacon("/api/bye", "{}"));
 api("/api/orders").then((d) => { $("orders").value = d.text || ""; }).catch(() => {});
 let timer = null, every = 2;
+/* ---------------- step previews: hover a step to read its output ---------------- */
+const PEEK = {cache: {}, show: null, hide: null, run: "", file: "", title: ""};
+function lightRole(role, on) {
+  for (const c of document.querySelectorAll('#team .card[data-role="' + role + '"]')) c.classList.toggle("hl", on);
+}
+async function peekOpen(li, run, s) {
+  const box = $("peek"), key = run + "/" + s.file;
+  PEEK.run = run; PEEK.file = s.file; PEEK.title = s.title;
+  $("peekTitle").textContent = s.title;
+  $("peekText").textContent = PEEK.cache[key] || "Loading...";
+  $("peekText").scrollTop = 0;
+  box.classList.add("on");
+  // just under the step (above it near the bottom of the window), so the highlighted member stays visible
+  const r = li.getBoundingClientRect();
+  box.style.width = Math.max(280, Math.min(560, r.width - 36)) + "px";
+  box.style.left = Math.max(10, Math.min(window.innerWidth - box.offsetWidth - 10, r.left + 30)) + "px";
+  const h = box.offsetHeight;
+  box.style.top = (r.bottom + 4 + h > window.innerHeight - 10 ? Math.max(10, r.top - h - 4) : r.bottom + 4) + "px";
+  if (!PEEK.cache[key]) {
+    const resp = await fetch("/api/output?run=" + encodeURIComponent(run) + "&file=" + encodeURIComponent(s.file), {cache: "no-store"});
+    const text = resp.ok ? await resp.text() : "This output could not be loaded.";
+    if (resp.ok) PEEK.cache[key] = text;
+    if (PEEK.file === s.file && PEEK.run === run) $("peekText").textContent = text;
+  }
+}
+function peekClose() { $("peek").classList.remove("on"); PEEK.file = ""; }
+function hoverable(li, s, run) {
+  li.onmouseenter = () => {
+    lightRole(s.role, true);
+    clearTimeout(PEEK.hide);
+    if (s.file) { clearTimeout(PEEK.show); PEEK.show = setTimeout(() => peekOpen(li, run, s), 200); }
+  };
+  li.onmouseleave = () => { lightRole(s.role, false); clearTimeout(PEEK.show); PEEK.hide = setTimeout(peekClose, 260); };
+  if (s.file) {
+    li.dataset.file = s.file;
+    li.title = "Hover to preview, click to open";
+    li.onclick = (e) => { if (e.target.tagName !== "BUTTON") { peekClose(); showFile(run, s.file, s.title); } };
+  }
+}
+
+/* ---------------- project timelapse ---------------- */
+let TL = null, tlZoom = 34, tlScrolled = false;
+const DAY = 86400000;
+const dayOf = (d) => Date.parse(d + "T00:00:00Z");
+async function loadProject() {
+  try { TL = await api("/api/timeline"); drawProject(); }
+  catch (e) { $("tlNote").textContent = e.message; }
+}
+function tile(k, v, s) { const t = el("div", "tile"); t.append(el("div", "k", k), el("div", "v", v), el("div", "s", s || "")); return t; }
+function drawProject() {
+  const T = TL;
+  const items = T.phases.reduce((a, p) => a + p.total, 0), done = T.phases.reduce((a, p) => a + p.done, 0);
+  const phasesDone = T.phases.filter((p) => p.state === "done").length;
+  const vdays = new Set(T.versions.map((v) => v.date));
+  const first = T.versions.length ? T.versions[T.versions.length - 1].date : T.today;
+  const prs = T.nights.filter((n) => n.outcome === "published").length;
+  const spent = T.nights.reduce((a, n) => a + (n.usd || 0), 0);
+  $("pTiles").replaceChildren(
+    tile("Version", T.main, "on main · started " + first),
+    tile("Roadmap", done + " / " + items, (items ? Math.round(100 * done / items) : 0) + "% of the items done"),
+    tile("Phases done", phasesDone + " / " + T.phases.length, T.phases.filter((p) => p.state === "next").length + " in progress"),
+    tile("Versions released", T.versions.length, "on " + vdays.size + " working days"),
+    tile("Night shifts", T.nights.length, prs + " opened a pull request · $" + spent.toFixed(2)));
+  drawTimeline();
+  // now / team / you
+  const now = $("pNow"); now.replaceChildren();
+  for (const p of T.phases.filter((x) => x.state === "next")) {
+    const w = el("div", "phase current");
+    const h = el("div", "head"); h.append(el("span", "", p.title + (p.version ? " · " + p.version : "")), el("span", "muted", p.done + "/" + p.total));
+    const bar = el("div", "bar"); const f = el("span"); f.style.width = (p.total ? Math.round(100 * p.done / p.total) : 0) + "%"; bar.append(f);
+    w.append(h, bar);
+    if (p.gate) w.append(el("small", "", "Done when: " + p.gate));
+    now.append(w);
+  }
+  if (!now.children.length) now.append(el("div", "muted", "No phase is in progress."));
+  const list = (who, box) => {
+    box.replaceChildren();
+    for (const p of T.phases.filter((x) => x.state === "next" || x.state === "planned")) {
+      const mine = p.open.filter((i) => i.who === who);
+      if (!mine.length) continue;
+      box.append(el("div", "muted", p.title));
+      for (const i of mine) {
+        const d = el("div", "item"); d.append(el("span", "id", i.id), document.createTextNode(i.title));
+        if (i.note) d.append(el("small", "", i.note));
+        box.append(d);
+      }
+    }
+    if (!box.children.length) box.append(el("div", "muted", "Nothing open."));
+  };
+  list("team", $("pTeam")); list("you", $("pYou"));
+}
+function drawTimeline() {
+  const T = TL, W = tlZoom, PAD = 120;
+  const dates = T.versions.map((v) => dayOf(v.date)).concat(T.nights.map((n) => dayOf(n.date)), [dayOf(T.today)]);
+  for (const p of T.phases) { if (p.start) dates.push(dayOf(p.start)); if (p.end) dates.push(dayOf(p.end)); }
+  const start = Math.min(...dates) - 2 * DAY, end = Math.max(...dates) + 4 * DAY;
+  const x = (d) => PAD + (dayOf(d) - start) / DAY * W;
+  const inner = $("tlIn"); inner.replaceChildren();
+  inner.style.setProperty("--day", W + "px");
+  const width = PAD + (end - start) / DAY * W;
+  // rows
+  const byDay = {};
+  for (const v of T.versions) (byDay[v.date] = byDay[v.date] || []).push(v);
+  const most = Math.max(1, ...Object.values(byDay).map((l) => l.length));
+  const unit = Math.max(3, Math.min(6, Math.floor(150 / most)));
+  const verH = most * unit + 22;
+  const dated = T.phases.filter((p) => p.start && p.end);
+  const lanes = [];
+  const laneOf = dated.map((p) => {
+    const a = dayOf(p.start), b = dayOf(p.end);
+    let i = lanes.findIndex((endAt) => endAt < a);
+    if (i < 0) { lanes.push(b); i = lanes.length - 1; } else lanes[i] = b;
+    return i;
+  });
+  const AX = 34, rows = [["Versions", AX, verH], ["Phases", AX + verH, lanes.length * 26 + 10], ["Night shifts", 0, 34]];
+  rows[2][1] = rows[1][1] + rows[1][2];
+  const height = rows[2][1] + rows[2][2];
+  inner.style.width = width + "px"; inner.style.height = height + "px";
+  // ticks
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  for (let t = start; t <= end; t += DAY) {
+    const d = new Date(t), first = d.getUTCDate() === 1;
+    if (!(first || W >= 28 || d.getUTCDay() === 1)) continue;
+    const tick = el("span", "tl-tick" + (first ? " month" : ""));
+    if (first) { const m = el("span", "", months[d.getUTCMonth()] + " " + d.getUTCFullYear()); m.style.cssText = "position:absolute;top:1px;left:3px"; tick.append(m); }
+    const n = el("span", "", (W >= 60 ? days[d.getUTCDay()] + " " : (W < 28 ? months[d.getUTCMonth()] + " " : "")) + d.getUTCDate());
+    n.style.cssText = "position:absolute;top:16px;left:3px"; tick.append(n);
+    tick.style.left = (PAD + (t - start) / DAY * W) + "px";
+    inner.append(tick);
+  }
+  for (const [name, top, h] of rows) {
+    const r = el("div", "tl-row"); r.style.top = top + "px"; r.style.height = h + "px";
+    r.append(el("span", "tl-lab", name)); inner.append(r);
+  }
+  // versions: one block per version, stacked per day
+  for (const [date, list] of Object.entries(byDay)) {
+    list.sort((a, b) => a.version.localeCompare(b.version, undefined, {numeric: true}));
+    list.forEach((v, i) => {
+      const b = el("div", "tl-ver");
+      b.style.left = (x(date) + 2) + "px"; b.style.height = (unit - 1) + "px";
+      b.style.top = (AX + verH - 4 - (i + 1) * unit) + "px";
+      b.onmousemove = (e) => tipShow(e, [v.version + " · " + v.date, v.title, "Day " + date + ": " + list.length + " version" + (list.length === 1 ? "" : "s")]);
+      b.onmouseleave = tipHide;
+      inner.append(b);
+    });
+    if (W >= 28) {
+      const c = el("div", "tl-count", String(list.length));
+      c.style.left = x(date) + "px"; c.style.width = W + "px"; c.style.top = (AX + verH - 4 - list.length * unit - 14) + "px";
+      inner.append(c);
+    }
+  }
+  // phases
+  dated.forEach((p, i) => {
+    const b = el("div", "tl-ph " + p.state + (p.forecast ? " fc" : ""), p.title + " · " + p.done + "/" + p.total);
+    b.style.left = x(p.start) + "px"; b.style.width = Math.max(W, x(p.end) - x(p.start) + W) + "px";
+    b.style.top = (rows[1][1] + 6 + laneOf[i] * 26) + "px";
+    const state = {done: "done", next: "in progress", planned: "planned", later: "later"}[p.state] || p.state;
+    b.onmousemove = (e) => tipShow(e, [p.title, (p.version ? p.version + " · " : "") + state + (p.forecast ? " (dates are a forecast)" : ""),
+      p.start + " to " + p.end, p.done + " of " + p.total + " items done", p.summary || ""].filter(Boolean));
+    b.onmouseleave = tipHide;
+    inner.append(b);
+  });
+  const undated = T.phases.filter((p) => !(p.start && p.end));
+  $("tlNote").textContent = undated.length ? "Not on the timeline (no dates yet): " + undated.map((p) => p.title).join(", ") : "";
+  // night shifts
+  for (const n of T.nights) {
+    const frac = (Number(n.run.slice(9, 11)) * 3600 + Number(n.run.slice(11, 13)) * 60) / 86400;
+    const d = el("div", "tl-night " + (n.outcome === "published" ? "ok" : "no"));
+    d.style.left = (x(n.date) + frac * W - 5) + "px"; d.style.top = (rows[2][1] + 12) + "px";
+    d.onmousemove = (e) => tipShow(e, ["Night shift " + n.run, n.task || "(no task picked)",
+      ({published: "opened a draft pull request", held: "held by the Andon Cord", nothing: "no file changes", not_applied: "not applied",
+        off: "publishing switched off", failed: "publishing failed"}[n.outcome] || n.status) + (n.version ? " · " + n.version : ""),
+      (n.lane ? n.lane + " lane · " : "") + "$" + (n.usd || 0).toFixed(2)]);
+    d.onmouseleave = tipHide;
+    d.onclick = () => showRun(n.run);
+    d.style.cursor = "pointer";
+    inner.append(d);
+  }
+  const today = el("div", "tl-today"); today.style.left = (x(T.today) + W / 2) + "px"; today.append(el("span", "", "today"));
+  inner.append(today);
+  if (!tlScrolled) { $("tl").scrollLeft = Math.max(0, x(T.today) - $("tl").clientWidth * 0.7); tlScrolled = true; }
+}
+for (const b of document.querySelectorAll("#tlZoom button")) b.onclick = () => {
+  const tl = $("tl"), mid = (tl.scrollLeft + tl.clientWidth / 2 - 120) / tlZoom;
+  tlZoom = Number(b.dataset.z);
+  for (const x of document.querySelectorAll("#tlZoom button")) x.classList.toggle("on", x === b);
+  if (TL) { drawTimeline(); tl.scrollLeft = Math.max(0, 120 + mid * tlZoom - tl.clientWidth / 2); }
+};
+$("tlToday").onclick = () => { tlScrolled = false; if (TL) drawTimeline(); };
+setInterval(() => { if ($("tab-project").classList.contains("on")) loadProject(); }, 60000);
+
+/* ---------------- process ---------------- */
+let P = null, processDirty = false;
+const SLOTS = ["start", "after_planning", "before_build", "after_build", "before_review", "end"];
+function markDirty() { processDirty = true; $("processNote").textContent = "Unsaved changes"; $("processNote").className = "dirty"; replan(); }
+async function loadProcess() {
+  if (!CFG) await loadSetup(); else if (!processDirty) syncFromForm();
+  replan();
+}
+let replanTimer = null;
+function replan() {
+  clearTimeout(replanTimer);
+  replanTimer = setTimeout(async () => {
+    try { P = await api("/api/plan", {roles: CFG.team, settings: CFG.settings}); } catch (e) { P = null; }
+    drawProcess();
+  }, 120);
+}
+function freqText(m) {
+  const tr = CFG.meeting_types[m.type].trigger;
+  if (tr) return "only " + CFG.triggers[tr];
+  return m.every === 1 ? "every night" : "every " + m.every + " nights";
+}
+function membersText(m) {
+  const slots = CFG.meeting_types[m.type].slots;
+  return Object.entries(slots).map(([slot, label]) => {
+    const v = (m.members || {})[slot];
+    const names = (Array.isArray(v) ? v : [v]).filter(Boolean).map(roleTitle);
+    return label + ": " + (names.join(", ") || "nobody");
+  }).join(" · ");
+}
+function whoChips(keys) {
+  const box = el("div", "who");
+  for (const k of keys) {
+    const r = CFG.team[k]; if (!r) continue;
+    box.append(el("span", "chip" + (r.enabled ? "" : " off"), r.title));
+  }
+  return box;
+}
+function drawProcess() {
+  if (!CFG) return;
+  const t = CFG.team, s = CFG.settings, parts = (P && P.parts) || {};
+  const on = (k) => t[k] && t[k].enabled;
+  const lead = on(s.lead) ? s.lead : (on("reviewer") ? "reviewer" : "manager");
+  const custom = (ph) => CFG.order.filter((k) => t[k].custom && t[k].phase === ph);
+  const calls = (n, extra) => (n || 0) + (n === 1 ? " call" : " calls") + (extra || "");
+  if (P) $("procTiles").replaceChildren(
+    tile("Full lane", "up to " + P.steps, "AI calls on night " + P.night),
+    s.lean.fast_lane ? tile("Fast lane", "up to " + P.fast, "when the boss writes LANE: FAST") : tile("Fast lane", "off", "switched off in the cost savers"),
+    tile("Pulled meetings", "+" + P.pulled, "Andon Cord / Delphi Poll, only when needed"),
+    tile("Next night", "#" + P.night, (P.due || []).filter((d, i) => d && s.meetings[i] && s.meetings[i].enabled && !CFG.meeting_types[s.meetings[i].type].trigger).length + " scheduled meetings due"));
+  const flow = $("flow"); flow.replaceChildren();
+  const stage = (n, title, text, who, n_calls, extra, fastskip) => {
+    const st = el("div", "stage" + (fastskip ? " fastskip" : ""));
+    const mid = el("div"); mid.append(el("div", "sh", title), el("div", "sx", text));
+    if (who && who.length) mid.append(whoChips(who));
+    if (extra) mid.append(extra);
+    st.append(el("div", "num", String(n)), mid, el("div", "calls", n_calls));
+    flow.append(st);
+  };
+  const slot = (when) => {
+    const box = el("div", "slot");
+    box.append(el("div", "sl", "Meetings: " + CFG.when[when]));
+    s.meetings.forEach((m, i) => {
+      if (m.when !== when) return;
+      const type = CFG.meeting_types[m.type];
+      const card = el("div", "mcard" + (m.enabled ? "" : " off"));
+      const held = el("label", "switch"); held.title = m.enabled ? "Switch this meeting off" : "Switch this meeting on";
+      const cb = el("input"); cb.type = "checkbox"; cb.checked = m.enabled;
+      cb.onchange = () => { m.enabled = cb.checked; markDirty(); };
+      held.append(cb, el("span"));
+      const name = el("button", "link mn", m.name); name.style.color = "var(--text)"; name.onclick = () => editMeeting(i);
+      const due = P && P.due && !type.trigger && !P.due[i] ? " · not due on night " + P.night : "";
+      const warn = (m.type === "andon" && when !== "after_build") ? " · put it After the build: it is pulled only when the fix loop ends stuck" : "";
+      card.append(held, name, el("span", "mt", m.name === type.name ? "" : type.name), el("span", "mf", freqText(m) + " · " + membersText(m) + due + warn),
+        el("span", "money", calls(P ? P.meetings[i] : 0, type.trigger ? " when pulled" : "")));
+      const ed = el("button", "link", "Edit"); ed.onclick = () => editMeeting(i);
+      const rm = el("button", "link", "Remove"); rm.style.color = "var(--fail)";
+      rm.onclick = () => { s.meetings.splice(i, 1); markDirty(); };
+      card.append(ed, rm);
+      box.append(card);
+    });
+    const add = el("button", "add", "+ Add a meeting here"); add.onclick = () => pickMeeting(when);
+    add.disabled = s.meetings.length >= CFG.max_meetings;
+    box.append(add);
+    flow.append(box);
+  };
+  slot("start");
+  stage(1, "Pick the task", "The " + roleTitle(lead) + " reads the roadmap, your orders, the chat and its last report, checks the files, and writes the " +
+    "dispatch contract: the task, the lane (FAST for a small, reversible fix; FULL for the rest) and the door (ONE-WAY if it is hard to undo).",
+    [lead], calls(1));
+  const planners = (lead !== "manager" ? ["manager"] : []).concat(["visionary", "designer", "art_director", "art_polish"], custom("planning"));
+  stage(2, "Planning", "The work plan, bold ideas, the exact values and checks, the art plan and a coherence check. Each member reads the files it needs. " +
+    "In the fast lane the brief goes straight to the programmer.", planners,
+    calls((parts.planning || 0) + Math.max(0, (parts["task and plan"] || 1) - 1)), null, true);
+  slot("after_planning");
+  slot("before_build");
+  stage(3, "Build", on("programmer") ? "The " + roleTitle("programmer") + " reads every file it changes and writes complete files, a changelog entry and roadmap lines." :
+    "The programmer is switched off, so no code is written tonight.", ["programmer"], calls(parts.build));
+  // the fix loop, drawn as a loop
+  const loop = el("div", "loop");
+  const box = (head, small) => { const b = el("div", "box", head); if (small) b.append(el("small", "", small)); return b; };
+  const godot = s.godot_path && s.godot_when !== "off";
+  if (godot && s.godot_when === "every_round") loop.append(box("Test", "Godot on your PC, no AI call"), el("span", "arr", "→"));
+  loop.append(box("Check", roleTitle("bug_checker") + (on("performance") ? "; round 0 also the " + roleTitle("performance") : "")), el("span", "arr", "→"),
+    box("Bug report", roleTitle("archivist") + ": FIX NEEDED or NO FIX NEEDED" + (s.lean.skip_clean_report ? "; skipped when clean" : "")), el("span", "arr", "→"),
+    box("Fix", roleTitle("programmer")), el("span", "arr", "↺"));
+  const rounds = el("select"); options(rounds, [["0", "0: check once, no fixes"], ["1", "1 fix round"], ["2", "2 fix rounds"], ["3", "3 fix rounds"]], String(s.fix_rounds));
+  rounds.onchange = () => { s.fix_rounds = Number(rounds.value); markDirty(); };
+  const rr = el("div", "row"); rr.style.marginTop = "8px"; rr.append(el("span", "muted", "Fix rounds"), rounds);
+  const ex = el("div"); ex.append(loop, rr, el("div", "sx", "Round 0 checks the first build. If the bug report says FIX NEEDED, the programmer fixes it and the next " +
+    "round checks again, up to " + s.fix_rounds + " time" + (s.fix_rounds === 1 ? "" : "s") + ". The loop stops as soon as everything is clean. " +
+    (godot && s.godot_when === "final" ? "Godot runs the tests once, after the last round. " : "") +
+    "If problems are left at the end, the work is stuck and the Andon Cord can be pulled."));
+  stage(4, "Fix loop", "Test → check → bug report → fix, repeated until clean or out of rounds.", ["bug_checker", "performance", "archivist", "programmer"].concat(custom("checks")),
+    "up to " + calls((parts.checks || 0) + (parts["fix loop"] || 0)), ex);
+  slot("after_build");
+  slot("before_review");
+  stage(5, "Review", "The boss reads the changed files, the last bug report, the Bar Raiser's findings and your review members' reports, then writes APPROVE or REVISE.",
+    custom("review").concat(["reviewer"]), calls(custom("review").filter(on).length + (on("reviewer") ? 1 : 0)));
+  stage(6, "Record and publish", "The " + roleTitle("archivist") + " records the night and ends with a one-line summary the team remembers. Then the studio applies the " +
+    "change and opens a draft pull request" + (s.open_pr ? "" : " (switched off: the change stays in the run folder)") + ", unless the Andon Cord said STOP.",
+    ["archivist"], calls(on("archivist") ? 1 : 0));
+  stage(7, "Report to you", "The boss writes tonight's report: what was done, what is unfinished, what is next, what it needs from you, risks and spending.",
+    [lead === "reviewer" || on("reviewer") ? "reviewer" : lead], calls(1));
+  slot("end");
+  // cost savers
+  const lv = $("levers"); lv.replaceChildren();
+  for (const [k, text] of Object.entries(CFG.lean_levers)) {
+    const row = el("div", "lever");
+    const sw = el("label", "switch"); const cb = el("input"); cb.type = "checkbox"; cb.checked = !!s.lean[k];
+    cb.onchange = () => { s.lean[k] = cb.checked; markDirty(); };
+    sw.append(cb, el("span"));
+    const [head, ...rest] = text.split(": ");
+    const txt = el("div"); txt.append(el("b", "", head), el("span", "", rest.join(": ")));
+    row.append(sw, txt); lv.append(row);
+  }
+  const cs = CFG.cost_saver, active = cs.roles.every((k) => !t[k] || t[k].models.anthropic === cs.anthropic);
+  const pre = $("preset"); pre.replaceChildren(el("div", "muted", "Cost-saver models: " + cs.note + "."));
+  const pb = el("button", "", active ? "Back to the usual models" : "Use the cost-saver models"); pb.style.marginTop = "8px";
+  pb.onclick = () => {
+    for (const k of cs.roles) if (t[k]) t[k].models.anthropic = active ? (t[k].models.anthropic === cs.anthropic ? "" : t[k].models.anthropic) : cs.anthropic;
+    markDirty();
+  };
+  pre.append(pb, el("div", "muted", active ? "On. Each member's own model is set in Team setup, Edit." : ""));
+  // meeting types
+  const mt = $("mtypes"); mt.replaceChildren();
+  for (const [k, ty] of Object.entries(CFG.meeting_types)) {
+    const d = el("div", "mtype"); d.append(el("b", "", ty.name + " "), el("span", "chip", ty.calls), el("small", "", ty.does), el("small", "", "After " + ty.after + "."));
+    mt.append(d);
+  }
+}
+function pickMeeting(when) {
+  const nodes = [el("div", "muted", "Add a meeting to: " + CFG.when[when])];
+  for (const [k, ty] of Object.entries(CFG.meeting_types)) {
+    const d = el("div", "mtype");
+    const b = el("button", "", "Add " + ty.name);
+    b.onclick = () => {
+      const base = JSON.parse(JSON.stringify(CFG.meeting_defaults.find((m) => m.type === k)));
+      base.when = when; CFG.settings.meetings.push(base); closeDrawer(); markDirty();
+    };
+    d.append(b, el("small", "", ty.does), el("small", "", ty.calls));
+    nodes.push(d);
+  }
+  openDrawer("Add a meeting", nodes);
+}
+function editMeeting(i) {
+  const m = CFG.settings.meetings[i], ty = CFG.meeting_types[m.type];
+  const f = el("div");
+  const field = (label, node, hint) => { const d = el("div", "field"); d.append(el("label", "", label), node); if (hint) d.append(el("div", "hint", hint)); f.append(d); return node; };
+  f.append(el("div", "muted", ty.name + ": " + ty.does), el("div", "muted", "After " + ty.after + "."), el("br"));
+  const name = el("input"); name.type = "text"; name.value = m.name; name.maxLength = 60; name.style.width = "100%"; field("Name", name);
+  const when = el("select"); options(when, Object.entries(CFG.when), m.when); field("When", when);
+  let every = null;
+  if (ty.trigger) field("How often", el("div", "", "Only " + CFG.triggers[ty.trigger] + "."));
+  else {
+    every = el("select");
+    options(every, [[1, "every night"], [2, "every 2nd night"], [3, "every 3rd night"], [5, "every 5th night"], [7, "once a week (every 7th night)"], [14, "every 14th night"]]
+      .map(([v, l]) => [String(v), l]), String(m.every));
+    if (![1, 2, 3, 5, 7, 14].includes(m.every)) { const o = el("option", "", "every " + m.every + " nights"); o.value = String(m.every); every.prepend(o); every.value = String(m.every); }
+    field("How often", every, "Counted by night number: night 1 always holds it.");
+  }
+  const picks = {};
+  for (const [slot, label] of Object.entries(ty.slots)) {
+    if (slot === "panel") {
+      const box = el("div", "checks");
+      for (const k of CFG.order) { const l = el("label"); const c = el("input"); c.type = "checkbox"; c.value = k; c.checked = (m.members.panel || []).includes(k); l.append(c, roleTitle(k)); box.append(l); }
+      picks[slot] = box; field(label, box, "Each answers on its own, without seeing the others. Up to 7.");
+    } else {
+      const sel = el("select"); options(sel, roleItems(), m.members[slot] || ""); picks[slot] = sel;
+      field(label, sel, m.type === "bar_raiser" ? "Best on a different AI than the programmer, and someone who did not work on the change." : "");
+    }
+  }
+  const agenda = el("textarea"); agenda.value = m.agenda || ""; agenda.maxLength = 1500; agenda.style.minHeight = "60px";
+  agenda.placeholder = m.type === "delphi" ? "The question for the panel. Empty = should the team do tonight's one-way-door task, and how." : "Optional: what to focus on.";
+  field(m.type === "delphi" ? "The question" : "Agenda", agenda);
+  const note = el("span", "muted");
+  const ok = el("button", "primary", "Apply");
+  ok.onclick = () => {
+    const members = {};
+    for (const [slot, node] of Object.entries(picks)) members[slot] = slot === "panel" ? [...node.querySelectorAll("input:checked")].map((x) => x.value) : node.value;
+    if (members.panel && (!members.panel.length || members.panel.length > 7)) { note.textContent = "Pick 1 to 7 panel members."; return; }
+    if (!name.value.trim()) { note.textContent = "Give the meeting a name."; return; }
+    Object.assign(m, {name: name.value.trim(), when: when.value, members, agenda: agenda.value.trim()});
+    if (every) m.every = Number(every.value);
+    closeDrawer(); markDirty();
+  };
+  const cancel = el("button", "", "Cancel"); cancel.onclick = closeDrawer;
+  const row = el("div", "row"); row.style.marginTop = "12px"; row.append(ok, cancel, note); f.append(row);
+  openDrawer("Meeting: " + m.name, [f]);
+}
+$("saveProcess").onclick = async () => {
+  try {
+    const r = await api("/api/config", collectFromCFG());
+    CFG = r.config; processDirty = false; drawSetup(); replan(); drawn.team = null; poll();
+    $("processNote").textContent = "Saved. It applies from the next night shift."; $("processNote").className = "muted";
+  } catch (e) { $("processNote").textContent = e.message; $("processNote").className = "dirty"; }
+};
+
+$("peek").onmouseenter = () => clearTimeout(PEEK.hide);
+$("peek").onmouseleave = () => { PEEK.hide = setTimeout(peekClose, 260); };
+$("peekOpen").onclick = () => { const r = PEEK.run, f = PEEK.file, t = PEEK.title; peekClose(); if (f) showFile(r, f, t); };
+$("toProcess").onclick = () => document.querySelector('nav button[data-tab="process"]').click();
+loadProject();
+
 function schedule() { if (timer) clearInterval(timer); timer = setInterval(poll, every * 1000); }
 const firstPoll = poll;
 poll = async function () { await firstPoll(); if (S && S.refresh && S.refresh !== every) { every = S.refresh; schedule(); } };

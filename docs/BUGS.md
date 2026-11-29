@@ -136,8 +136,8 @@ not a structural review or a fix. Full current-state evidence: [REVIEW_CONSOLIDA
 | B98 | Open | Medium | Storage / Backpack | Carry (and Pack for a laptop) takes the bottom item out from under a pile without checking blocked(); the laptop on top keeps its "on" link and is drawn floating | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
 | B99 | Open | Low | Bench / Manual | The thermal paste manual (970,500, 300x196) covers the right part of the paste stage's status text, and the mouse wheel over it also turns the held tool | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
 | B100 | Open | Low | Customers / Laptop | A returning laptop customer (Mara) brings a tower: make_ticket_job("") returns before _carry_in, and draw_case's as_laptop refuses scripted people | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
-| B101 | Open | Medium | Studio tooling / Security | The studio dashboard's POST endpoints (/api/start, /api/toggle, /api/stop, /api/quit) check neither Origin nor Host, so any web page the user visits can start a paid run that pushes a branch and opens a draft PR | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
-| B102 | Open | Low | Studio tooling | studio_app.py still lists the old four roles; the first line from a ten-role run (e.g. visionary) raises KeyError in _set_stage inside _poll, which stops the window updating; its history reads 04_review.md, now the art plan | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B101 | Fixed | Medium | Studio tooling / Security | The studio dashboard's POST endpoints (/api/start, /api/toggle, /api/stop, /api/quit) check neither Origin nor Host, so any web page the user visits can start a paid run that pushes a branch and opens a draft PR | 0.59.21 | Sandbox test with curl against the running dashboard (not in CI): a POST without the dashboard header, with another Origin or another Host is refused (403); the dashboard page itself still works (headless Chrome) |
+| B102 | Fixed | Low | Studio tooling | studio_app.py still lists the old four roles; the first line from a ten-role run (e.g. visionary) raises KeyError in _set_stage inside _poll, which stops the window updating; its history reads 04_review.md, now the art plan | 0.59.21 | studio_app.py removed; the dashboard replaced it (nothing imports it: checked with grep) |
 | B103 | Open | Low | Studio tooling | The studio writes files before any git step; a bad roadmap.json or project.godot block, or a failed branch checkout, leaves the changes uncommitted on the current branch and every later run refuses at git_ready | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
 | B104 | Open | Low | Studio tooling | User-reported (0.59.11 changelog): on the user's PC the dashboard server stopped a few seconds after the app window opened, without a logged reason (0.59.10 fixed an earlier stop when Chrome handed off) | — | User report recorded in the 0.59.11 changelog entry; cause unknown |
 | B105 | Fixed | Medium | Studio budgets | each step's token count included every earlier step that used the same AI connection, so spending grew too fast (and a provider that reported nothing counted as free) | 0.59.16 | Simulated night shift with CrewAI-style running totals; see details |
@@ -1372,18 +1372,24 @@ then-current design wording do not override the current status, D150 or the late
 
 - Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PRs #103–#111), 29 November 2026
 - Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; the studio was not run
-- Fixed in: — (open; studio tooling owner)
+- Fixed in: 0.59.21 by Claude (Opus 5.5, model id claude-opus-5-5). Every POST except `/api/bye` now needs the header
+  `X-Night-Shift: 1` (a cross-site page cannot send it without a CORS preflight, which the dashboard never answers), a
+  `Host` of `127.0.0.1:8765` or `localhost:8765`, and no foreign `Origin`. GET requests with another `Host` are refused,
+  which stops a DNS-rebinding page reading `/api/state`. `/api/bye` stays open: the closing window sends it with
+  `sendBeacon`, which cannot set headers, and it only starts the dashboard's idle timer.
 - Root cause: `tools/studio/studio_dashboard.py` `do_POST` (lines 411–433) listens on 127.0.0.1 (good) but checks neither `Origin` nor `Host`, and parses the body with `json.loads` whatever its Content-Type, so a `text/plain` cross-site "simple request" (`fetch(..., {method:"POST", mode:"no-cors"})`) reaches `/api/start`, `/api/toggle`, `/api/stop` and `/api/quit`. A DNS-rebinding page can also read `/api/state` (logs and model output).
 - Expected / actual: only the dashboard page can control the studio / any page open in the user's browser can start a paid multi-provider run that ends in `git push` and a draft PR, switch roles off, or stop the dashboard. Browsers' private-network protections may block some of this; not relied on.
 - Fix direction (for the owner): reject requests whose `Host` is not `127.0.0.1:<port>`/`localhost:<port>` or whose `Origin` is present and different; require `Content-Type: application/json` or a per-launch token in a header.
-- Regression / evidence: none yet.
+- Regression / evidence: sandbox test with curl against the running dashboard (not in CI): no header → 403, foreign
+  Origin → 403, foreign Host → 403, the dashboard's own requests → 200; the page works in headless Chrome.
 
 ### B102 — The Studio window freezes on a ten-role run
 
 - Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PRs #103–#111), 29 November 2026
 - Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; the studio was not run
-- Fixed in: — (open; studio tooling owner)
-- Root cause: `tools/studio/studio_app.py` line 24 still lists `["manager", "designer", "programmer", "reviewer"]`, while `nightshift_studio.py` now runs ten roles (line 76 on). The first stage line for another role (for example `visionary`) raises `KeyError` at `self.role_widgets[role]` (line 308) inside `_poll`, which catches only `queue.Empty`, so `root.after(200, self._poll)` is never scheduled again. Run history also reads `04_review.md` (line 80), now the art plan.
+- Fixed in: 0.59.21 by Claude (Opus 5.5, model id claude-opus-5-5): the old window, studio_app.py, was removed. The
+  dashboard (`studio_dashboard.py`) replaced it in 0.59.10 and nothing starts or imports the old window.
+- Root cause: studio_app.py (in tools/studio, removed in 0.59.21) line 24 still lists `["manager", "designer", "programmer", "reviewer"]`, while `nightshift_studio.py` now runs ten roles (line 76 on). The first stage line for another role (for example `visionary`) raises `KeyError` at `self.role_widgets[role]` (line 308) inside `_poll`, which catches only `queue.Empty`, so `root.after(200, self._poll)` is never scheduled again. Run history also reads `04_review.md` (line 80), now the art plan.
 - Expected / actual: the window follows the run / it stops updating at the first new role, including the end-of-run handling.
 - Regression / evidence: none yet.
 

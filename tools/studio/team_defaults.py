@@ -115,33 +115,99 @@ PHASES = {
     "checks": "Checks: beside the bug checker; its findings go into the archivist's bug report",
     "review": "Review: just before the boss reviews; the boss reads its report",
 }
-# When a meeting can be held.
+# Where a meeting can sit in the night.
 MEETING_WHEN = {
     "start": "After the boss picks the task",
     "after_planning": "After planning",
-    "after_build": "After the build and fix rounds",
+    "before_build": "Before the programmer builds",
+    "after_build": "After the build and the fix loop",
     "before_review": "Just before the boss reviews",
     "end": "At the end, after the boss's report",
 }
-MEETING_STYLES = {
-    "round_table": "Round table: the host asks each attendee, they answer, the recorder writes minutes, then they reconvene",
-    "check_in": "Quick check-in: the recorder (or host) reads the work so far and writes the minutes (one call)",
+# Meeting types, after the research on token-efficient agents: written artefacts instead of talk, short fixed formats,
+# exception-only escalation, a clean outside reviewer, and blind polling instead of open debate.
+MEETING_TYPES = {
+    "silent_read": {
+        "name": "Silent Read", "after": "Amazon's six-page memo: everyone reads the same document first",
+        "does": "The recorder reads everything the team has written so far and sends one set of minutes: the decisions, "
+                "and a precise conclusion for each member's area. Nobody talks.",
+        "slots": {"recorder": "Recorder"}, "calls": "1 call",
+    },
+    "backbrief": {
+        "name": "Backbrief", "after": "Mission Command: say back the order before you act",
+        "does": "Before building, the doer says back in a few lines what it will change, in which files, what it will "
+                "leave alone and the riskiest part. The approver answers GO or corrects it. Catches a wrong plan before "
+                "the expensive build.",
+        "slots": {"doer": "Says it back", "approver": "Answers GO or corrects"}, "calls": "2 calls",
+    },
+    "bar_raiser": {
+        "name": "Bar Raiser", "after": "Amazon's outside interviewer and Pixar's Braintrust",
+        "does": "A member who did not work on the change assumes it was merged and failed, and names the three likeliest "
+                "reasons, with file and line. Symptoms only, no rewrites. Best on a different AI than the programmer.",
+        "slots": {"reviewer": "Outside reviewer"}, "calls": "1 call",
+    },
+    "andon": {
+        "name": "Andon Cord", "after": "Toyota: pull the cord only when something is wrong",
+        "does": "Held only when the work is stuck: the fix loop ended with problems left, or Godot tests still fail. The "
+                "recorder writes a four-line report (situation, background, assessment, recommendation) and the approver "
+                "decides: publish as a draft with a warning, or stop and leave it for the next night.",
+        "slots": {"recorder": "Writes the report", "approver": "Decides"}, "calls": "2 calls, only when pulled",
+        "trigger": "stuck",
+    },
+    "delphi": {
+        "name": "Delphi Poll", "after": "RAND's Delphi method: independent answers, no debate",
+        "does": "Held only for a one-way door (a change that is hard to undo, like save files or ownership). Each panel "
+                "member answers the same question without seeing the others; the recorder merges the answers, keeping "
+                "the minority view.",
+        "slots": {"panel": "Panel", "recorder": "Merges the answers"}, "calls": "panel size + 1 calls, only when pulled",
+        "trigger": "one_way_door",
+    },
 }
+TRIGGERS = {"stuck": "when the work is stuck", "one_way_door": "when the boss marks the task a one-way door"}
 CUSTOM_RE = re.compile(r"^custom_[a-z0-9_]{1,30}$")
 MAX_CUSTOM, MAX_MEETINGS = 12, 8
 
 DEFAULT_MEETINGS = [
-    {"name": "Planning meeting", "when": "after_planning", "host": "visionary", "recorder": "archivist",
-     "attendees": [], "style": "round_table", "reconvene": 1, "agenda": "", "enabled": True},
-    {"name": "Build review", "when": "after_build", "host": "visionary", "recorder": "archivist",
-     "attendees": [], "style": "round_table", "reconvene": 1, "agenda": "", "enabled": True},
+    {"type": "silent_read", "name": "Silent Read", "when": "after_planning", "every": 1, "enabled": True, "agenda": "",
+     "members": {"recorder": "archivist"}},
+    {"type": "delphi", "name": "Delphi Poll", "when": "before_build", "every": 1, "enabled": True, "agenda": "",
+     "members": {"panel": ["designer", "visionary", "bug_checker"], "recorder": "archivist"}},
+    {"type": "backbrief", "name": "Backbrief", "when": "before_build", "every": 1, "enabled": True, "agenda": "",
+     "members": {"doer": "programmer", "approver": "reviewer"}},
+    {"type": "andon", "name": "Andon Cord", "when": "after_build", "every": 1, "enabled": True, "agenda": "",
+     "members": {"recorder": "archivist", "approver": "reviewer"}},
+    {"type": "bar_raiser", "name": "Bar Raiser", "when": "before_review", "every": 1, "enabled": True, "agenda": "",
+     "members": {"reviewer": "visionary"}},
 ]
+
+# Lean mode: the cost savers from the research. Each can be switched off in the dashboard's Process tab.
+LEAN_LEVERS = {
+    "slim_context": "Slim shared brief: rules, the current milestone, the newest handoff section and the open roadmap "
+                    "items, instead of the whole HANDOFF and roadmap. Members read anything else with their tools.",
+    "cache_order": "Cache-friendly prompts: the shared part comes first and is identical for every member, so providers "
+                   "bill repeats at about a tenth of the price.",
+    "short_answers": "Short, structured answers: the brief is a short contract, reports have fixed headings and word limits.",
+    "fast_lane": "Fast lane: for a small, reversible task the boss writes LANE: FAST and the night skips planning and "
+                 "meetings (the Andon Cord still works).",
+    "skip_clean_report": "Skip the bug report when everything is clean: Godot tests pass (or are off) and the bug "
+                         "checker finds nothing, so the archivist and the fix loop are not needed.",
+    "summary_memory": "One-line memory: members remember each earlier night by the archivist's one-line summary, instead of "
+                      "reading whole run records, and keep shorter meeting notes.",
+}
+# The cost-saver preset: members that read, sort and summarise use Claude Sonnet instead of Opus when Claude is their
+# choice. The boss (which reviews) and the bug checker keep their models; the programmer already uses Sonnet.
+COST_SAVER = {"note": "Claude Sonnet instead of Opus for everyone except the Boss and the Bug Checker",
+              "roles": ["manager", "visionary", "designer", "art_director", "art_polish", "performance", "archivist"],
+              "anthropic": "anthropic/claude-sonnet-5-5"}
+# Share of the input price billed for input the provider had cached (approximate; providers set their own discounts).
+CACHED_RATIO = {"anthropic": 0.1, "openai": 0.1, "gemini": 0.25, "mistral": 0.1}
 
 DEFAULT_SETTINGS = {
     "lead": "reviewer",      # who picks the task
     "report_reach": 1,       # how many levels up a finished report travels: 1 = direct supervisor only, 9 = everyone above
     "fix_rounds": 1,         # archivist -> programmer bug-fix rounds after the first build (0 to 3)
     "meetings": DEFAULT_MEETINGS,
+    "lean": {lever: True for lever in LEAN_LEVERS},
     "models": {"anthropic": "", "openai": "", "gemini": "", "mistral": ""},  # blank = the .env setting, then the built-in id
     "prices": {},             # model id -> [input $, output $] per million tokens; missing = DEFAULT_PRICES
     "run_budget_usd": 0.0,    # stop a night shift once it has spent this much (0 = no limit)
@@ -229,11 +295,14 @@ def price_of(settings, model):
     return DEFAULT_PRICES.get(model)
 
 
-def cost_of(settings, model, tokens_in, tokens_out):
+def cost_of(settings, model, tokens_in, tokens_out, cached=0):
+    """Dollars for one call. Cached input (part of tokens_in) is billed at the provider's cached share of the price."""
     price = price_of(settings, model)
     if not price:
         return None
-    return (tokens_in * price[0] + tokens_out * price[1]) / 1_000_000
+    cached = max(0, min(cached, tokens_in))
+    ratio = CACHED_RATIO.get(model.split("/", 1)[0], 1.0)
+    return ((tokens_in - cached) * price[0] + cached * price[0] * ratio + tokens_out * price[1]) / 1_000_000
 
 
 def chain_up(team, key):
@@ -268,60 +337,85 @@ def title(team, key):
     return team[key]["title"] if key in team else key
 
 
-def meeting_attendees(team, meeting):
-    """Who answers in a meeting: the chosen attendees (or everyone switched on), minus the host and the recorder."""
-    chosen = meeting["attendees"] or order(team)
-    return [a for a in chosen if a in team and team[a]["enabled"] and a not in (meeting["host"], meeting["recorder"])]
-
-
 def _on(team, key):
     return key in team and team[key]["enabled"]
 
 
+def meeting_members(meeting):
+    """The member keys a meeting uses, flattened."""
+    out = []
+    for value in meeting.get("members", {}).values():
+        out += value if isinstance(value, list) else [value]
+    return [k for k in out if k]
+
+
 def meeting_calls(team, meeting):
-    """AI calls one meeting makes at most, exactly as the studio runs it: the host's questions and the answers only if
-    the host is on; the minutes and every reconvene round only if the recorder (or the host, if there is none) is on."""
-    if not meeting["enabled"] or meeting["host"] not in team:
+    """AI calls one meeting makes at most, exactly as the studio runs it. A member who is off is skipped."""
+    if not meeting["enabled"]:
         return 0
-    recorder = meeting["recorder"] if meeting["recorder"] in team else meeting["host"]
-    attendees = len(meeting_attendees(team, meeting))
-    if meeting["style"] == "check_in" or not attendees:
-        return 1 if _on(team, recorder) else 0
-    calls = (1 + attendees) if _on(team, meeting["host"]) else 0
-    if _on(team, recorder):
-        calls += 1 + meeting["reconvene"] * (attendees + 1)
-    return calls
+    m, kind = meeting.get("members", {}), meeting["type"]
+    if kind in ("silent_read",):
+        return 1 if _on(team, m.get("recorder")) else 0
+    if kind == "backbrief":
+        return (1 if _on(team, m.get("doer")) else 0) + (1 if _on(team, m.get("doer")) and _on(team, m.get("approver")) else 0)
+    if kind == "bar_raiser":
+        return 1 if _on(team, m.get("reviewer")) else 0
+    if kind == "andon":
+        return (1 if _on(team, m.get("recorder")) else 0) + (1 if _on(team, m.get("approver")) else 0)
+    if kind == "delphi":
+        panel = sum(_on(team, k) for k in m.get("panel", []))
+        return panel + (1 if panel and _on(team, m.get("recorder")) else 0)
+    return 0
+
+
+def meeting_held(meeting, night_no):
+    """Whether a scheduled (not triggered) meeting is held on this night: every N nights, starting with night 1."""
+    return (max(1, night_no) - 1) % max(1, meeting.get("every", 1)) == 0
 
 
 def custom_in(team, phase):
     return [k for k in order(team) if team[k]["custom"] and team[k]["phase"] == phase]
 
 
-def plan_breakdown(team, settings):
-    """The most AI calls a night shift can make with this setup, by part. Switched-off members, meetings they cannot
-    hold and steps that cannot happen are not counted. A member over its budget, a fix round that is not needed, or a
-    host who asks fewer questions make it fewer. Each call is one task for one member; reading files adds API requests."""
+def plan_breakdown(team, settings, lane="full", night_no=1):
+    """The most AI calls a night shift can make with this setup, by part, on a given night. Switched-off members,
+    meetings they cannot hold, meetings not due tonight and steps that cannot happen are not counted. Meetings that
+    are only held when pulled (Andon Cord, Delphi Poll) are counted separately. A fix round that is not needed, a clean
+    report that is skipped, or a member over its budget make it fewer. Reading files adds API requests, not calls."""
     on = lambda k: _on(team, k)
-    meet = lambda when: sum(meeting_calls(team, m) for m in settings["meetings"] if m["when"] == when)
+    fast = lane == "fast"
     lead = settings["lead"] if on(settings["lead"]) else next((k for k in ("reviewer", "manager") if on(k)), settings["lead"])
-    parts = {"task and plan": 1 + (1 if lead != "manager" and on("manager") else 0)}
-    parts["planning"] = sum(on(k) for k in ("visionary", "designer", "art_director", "art_polish")) + \
-        sum(on(k) for k in custom_in(team, "planning"))
-    parts["meetings"] = meet("start") + meet("after_planning") + meet("before_review") + meet("end")
+    parts = {"task and plan": 1 + (1 if lead != "manager" and on("manager") and not fast else 0)}
+    parts["planning"] = 0 if fast else (sum(on(k) for k in ("visionary", "designer", "art_director", "art_polish")) +
+                                        sum(on(k) for k in custom_in(team, "planning")))
+    scheduled = triggered = 0
+    for meeting in settings["meetings"]:
+        if not meeting["enabled"] or (meeting["when"] == "after_build" and not on("programmer")):
+            continue
+        if meeting["type"] in ("backbrief", "bar_raiser") and not on("programmer"):
+            continue
+        calls = meeting_calls(team, meeting)
+        if MEETING_TYPES[meeting["type"]].get("trigger"):
+            if not (fast and meeting["type"] != "andon"):
+                triggered += calls
+        elif not fast and meeting_held(meeting, night_no):
+            scheduled += calls
+    parts["meetings"] = scheduled
     build = checks = fixes = 0
     if on("programmer"):
         build = 1
         checks = (on("bug_checker") + on("performance") + on("archivist") + sum(on(k) for k in custom_in(team, "checks")))
         fixes = settings["fix_rounds"] * (1 + on("bug_checker") + on("archivist"))
-        parts["meetings"] += meet("after_build")
-    parts["build"], parts["checks"], parts["fix rounds"] = build, checks, fixes
+    parts["build"], parts["checks"], parts["fix loop"] = build, checks, fixes
     parts["review and report"] = sum(on(k) for k in custom_in(team, "review")) + on("reviewer") + on("archivist") + 1
+    parts["meetings when pulled"] = triggered
     return parts
 
 
-def plan_count(team, settings):
+def plan_count(team, settings, lane="full", night_no=1, with_triggered=True):
     """The most AI calls a night shift can make with this setup. Shared by the studio and the dashboard."""
-    return sum(plan_breakdown(team, settings).values())
+    parts = plan_breakdown(team, settings, lane, night_no)
+    return sum(v for k, v in parts.items() if with_triggered or k != "meetings when pulled")
 
 
 def _base_role(key):
@@ -372,26 +466,28 @@ def _apply(role, raw, key):
 
 
 def _meeting(raw, team):
-    base = copy.deepcopy(DEFAULT_MEETINGS[0])
-    if not isinstance(raw, dict):
-        return base
+    """One meeting from saved data. The round-table meetings of 0.59.12-0.59.19 have no type and are not kept."""
+    if not isinstance(raw, dict) or raw.get("type") not in MEETING_TYPES:
+        return None
+    kind = raw["type"]
+    base = copy.deepcopy(next(m for m in DEFAULT_MEETINGS if m["type"] == kind))
     if isinstance(raw.get("name"), str) and raw["name"].strip():
         base["name"] = raw["name"].strip()[:60]
     if raw.get("when") in MEETING_WHEN:
         base["when"] = raw["when"]
-    if raw.get("host") in team:
-        base["host"] = raw["host"]
-    if raw.get("recorder") in team or raw.get("recorder") in ("", None):
-        base["recorder"] = raw.get("recorder") or ""
-    if isinstance(raw.get("attendees"), list):
-        base["attendees"] = [a for a in raw["attendees"] if a in team]
-    if raw.get("style") in MEETING_STYLES:
-        base["style"] = raw["style"]
-    base["reconvene"] = _clamp(raw.get("reconvene", base["reconvene"]), *LIMITS["reconvene"], base["reconvene"])
+    base["every"] = _clamp(raw.get("every", 1), 1, 14, 1)
     if isinstance(raw.get("agenda"), str):
         base["agenda"] = raw["agenda"].strip()[:1500]
     if "enabled" in raw:
         base["enabled"] = bool(raw["enabled"])
+    members = raw.get("members", {}) if isinstance(raw.get("members"), dict) else {}
+    for slot in MEETING_TYPES[kind]["slots"]:
+        value = members.get(slot)
+        if slot == "panel":
+            if isinstance(value, list):
+                base["members"]["panel"] = [k for k in value if k in team][:7]
+        elif value in team:
+            base["members"][slot] = value
     return base
 
 
@@ -424,15 +520,11 @@ def normalise(data):
     settings["report_reach"] = _clamp(saved.get("report_reach", 1), *LIMITS["report_reach"], 1)
     settings["fix_rounds"] = _clamp(saved.get("fix_rounds", 1), *LIMITS["fix_rounds"], 1)
     meetings = saved.get("meetings")
-    if isinstance(meetings, list):
-        settings["meetings"] = [_meeting(m, team) for m in meetings[:MAX_MEETINGS]]
-    elif isinstance(meetings, dict):  # 0.59.12-0.59.14 kept one meeting setup: keep its host, style and attendees
-        settings["meetings"] = []
-        for default in DEFAULT_MEETINGS:
-            if meetings.get(default["when"], True):
-                settings["meetings"].append(_meeting(dict(default, host=meetings.get("host", default["host"]),
-                                                          style=meetings.get("style", default["style"]),
-                                                          attendees=meetings.get("attendees", [])), team))
+    if isinstance(meetings, list) and any(isinstance(m, dict) and m.get("type") for m in meetings):
+        settings["meetings"] = [m for m in (_meeting(x, team) for x in meetings[:MAX_MEETINGS]) if m]
+    # anything else (no setting, or the old round tables) gets the new default meetings
+    lean = saved.get("lean", {}) if isinstance(saved.get("lean"), dict) else {}
+    settings["lean"] = {lever: bool(lean.get(lever, True)) for lever in LEAN_LEVERS}
     models = saved.get("models", {}) if isinstance(saved.get("models"), dict) else {}
     for provider in PROVIDERS:
         try:
@@ -505,12 +597,15 @@ def validate(payload):
         if len(meetings) > MAX_MEETINGS:
             raise ValueError(f"At most {MAX_MEETINGS} meetings.")
         for m in meetings:
-            if not isinstance(m, dict) or not str(m.get("name", "")).strip():
+            if not isinstance(m, dict) or m.get("type") not in MEETING_TYPES:
+                raise ValueError("Every meeting needs a type.")
+            if not str(m.get("name", "")).strip():
                 raise ValueError("Every meeting needs a name.")
-            if m.get("host") not in keys:
-                raise ValueError(f"The meeting '{m['name']}' needs a host from the team.")
-            if m.get("recorder") not in ("", None, *keys):
-                raise ValueError(f"The meeting '{m['name']}' has a recorder who is not on the team.")
+            for slot, label in MEETING_TYPES[m["type"]]["slots"].items():
+                value = (m.get("members") or {}).get(slot)
+                values = value if isinstance(value, list) else [value]
+                if not values or any(v not in keys for v in values):
+                    raise ValueError(f"The meeting '{m['name']}' needs a team member for '{label}'.")
     team, settings = normalise(payload)
     if not team[settings["lead"]]["enabled"]:
         raise ValueError(f"The {title(team, settings['lead'])} picks the task, so it cannot be switched off.")

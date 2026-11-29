@@ -241,7 +241,8 @@ class RunState:
             "started": time.time(), "alive_at": time.time(), "message": "",
             "planned_steps": planned, "steps": [], "relay": "", "notes": {},
             "task": "", "team": team, "settings": settings,
-            "spent_usd": 0.0, "spent_tokens": 0, "spent_requests": 0, "spent_by_role": {}, "unpriced_models": [],
+            "spent_usd": 0.0, "spent_tokens": 0, "spent_requests": 0, "spent_cached": 0, "spent_input": 0,
+            "spent_by_role": {}, "unpriced_models": [],
             "budget_usd": settings["run_budget_usd"], "budget_tokens": settings["run_budget_tokens"],
         }
         self.write()
@@ -270,9 +271,11 @@ class RunState:
         step.update(status=status, provider=provider, file=file, ended=time.time())
         if usage:
             step.update(tokens_in=usage["in"], tokens_out=usage["out"], cost=usage["cost"], estimated=usage.get("estimated", False),
-                        requests=usage.get("requests", 0))
+                        requests=usage.get("requests", 0), cached=usage.get("cached", 0))
             self.data["spent_tokens"] += usage["in"] + usage["out"]
             self.data["spent_requests"] += usage.get("requests", 0)
+            self.data["spent_cached"] += usage.get("cached", 0)
+            self.data["spent_input"] += usage["in"]
             self.data["spent_usd"] = round(self.data["spent_usd"] + (usage["cost"] or 0.0), 6)
             mine = self.data["spent_by_role"].setdefault(step["role"], {"usd": 0.0, "tokens": 0})
             mine["tokens"] += usage["in"] + usage["out"]
@@ -351,17 +354,19 @@ def llm_totals(llm):
     except Exception:
         return None
     return (int(getattr(summary, "prompt_tokens", 0) or 0), int(getattr(summary, "completion_tokens", 0) or 0),
-            int(getattr(summary, "total_tokens", 0) or 0), int(getattr(summary, "successful_requests", 0) or 0))
+            int(getattr(summary, "total_tokens", 0) or 0), int(getattr(summary, "successful_requests", 0) or 0),
+            int(getattr(summary, "cached_prompt_tokens", 0) or 0))
 
 
 def usage_between(before, after, result, settings, model, prompt_chars, answer_chars):
     """Tokens and dollars of one step. CrewAI's totals grow across steps that share a connection, so the step's
     share is the difference before and after it. If nothing was reported, estimate from the text (about 4
     characters per token) and say so."""
-    tokens_in = tokens_out = requests = 0
+    tokens_in = tokens_out = requests = cached = 0
     if before is not None and after is not None:
         tokens_in, tokens_out = after[0] - before[0], after[1] - before[1]
         requests = max(0, after[3] - before[3])
+        cached = max(0, after[4] - before[4])
         if not tokens_in and not tokens_out and after[2] > before[2]:
             tokens_in = after[2] - before[2]
     if not tokens_in and not tokens_out and result is not None:
@@ -374,7 +379,8 @@ def usage_between(before, after, result, settings, model, prompt_chars, answer_c
     if not requests and (tokens_in or tokens_out) and result is not None:
         requests = 1
     return {"in": max(0, tokens_in), "out": max(0, tokens_out), "model": model, "estimated": estimated,
-            "requests": requests, "cost": td.cost_of(settings, model, max(0, tokens_in), max(0, tokens_out))}
+            "requests": requests, "cached": min(cached, max(0, tokens_in)),
+            "cost": td.cost_of(settings, model, max(0, tokens_in), max(0, tokens_out), cached)}
 
 
 def add_usage(total, extra):
@@ -384,6 +390,7 @@ def add_usage(total, extra):
         return dict(extra)
     total = dict(total, **{"in": total["in"] + extra["in"], "out": total["out"] + extra["out"],
                            "requests": total.get("requests", 0) + extra.get("requests", 0),
+                           "cached": total.get("cached", 0) + extra.get("cached", 0),
                            "estimated": total["estimated"] or extra["estimated"]})
     if total.get("cost") is not None and extra.get("cost") is not None:
         total["cost"] = total["cost"] + extra["cost"]
@@ -400,11 +407,19 @@ class StepFailed(RuntimeError):
         self.usage = usage
 
 
-def run_stage(stage, description, expected_output, inputs):
+SHARED_PERSONA = {
+    "role": "Night Shift studio member",
+    "goal": "Do the task you are given for tonight's night shift on the Nightshift game repository, in the format asked.",
+    "backstory": "You work in a small AI team on a Godot 4.7.2 game. Your own role, goal and instructions are in the task. "
+                 "You read files with your tools before you rely on them, and you never claim code was run.",
+}
+
+
+def run_stage(stage, description, expected_output, inputs, shared_persona=False):
     """Run one call for a role. Try its ranked providers in order; the next one takes over if one fails.
     Returns (text, "provider (model)", usage)."""
     team, settings = team_now()   # read before every call: dashboard changes apply from the next step
-    role = td.role_prompt(team, stage)
+    role = SHARED_PERSONA if shared_persona else td.role_prompt(team, stage)
     retries, delay = settings["retries"], settings["retry_delay"]
     failures, spent = [], None
     prompt_chars = len(description) + sum(len(str(v)) for v in inputs.values())
@@ -488,15 +503,53 @@ def newest_changelog_entry():
     return text[match.start():end].strip()
 
 
-def build_context(handoff_chars=40000):
+def build_context(settings):
+    """The shared project context every member reads. Lean: a slim brief with pointers; members read more with tools."""
+    if not settings["lean"]["slim_context"]:
+        chars = settings["handoff_chars"]
+        return "\n\n".join([
+            "=== AGENTS.md (project rules) ===\n" + read_project("AGENTS.md"),
+            "=== STABILISATION.md (current milestone) ===\n" + read_project("STABILISATION.md"),
+            f"=== HANDOFF.md (first {chars} characters) ===\n" + read_project("HANDOFF.md", chars),
+            "=== docs/roadmap.json (the plan) ===\n" + read_project("docs/roadmap.json"),
+            "=== Newest CHANGELOG entry ===\n" + newest_changelog_entry(),
+            f"=== Current version: {current_version()} ===",
+        ])
     return "\n\n".join([
+        f"=== Project: Nightshift, Godot 4.7.2, version {current_version()} ===\nThis is a slim brief. Read any file you need "
+        "with your tools (list_project_files, read_project_file, search_project); never guess what a file contains.",
         "=== AGENTS.md (project rules) ===\n" + read_project("AGENTS.md"),
-        "=== STABILISATION.md (current milestone) ===\n" + read_project("STABILISATION.md"),
-        f"=== HANDOFF.md (first {handoff_chars} characters) ===\n" + read_project("HANDOFF.md", handoff_chars),
-        "=== docs/roadmap.json (the plan) ===\n" + read_project("docs/roadmap.json"),
-        "=== Newest CHANGELOG entry ===\n" + newest_changelog_entry(),
-        f"=== Current version: {current_version()} ===",
+        "=== STABILISATION.md (current milestone) ===\n" + read_project("STABILISATION.md", 6000),
+        "=== HANDOFF.md, current section only ===\n" + current_handoff(),
+        "=== Open roadmap work (docs/roadmap.json; 'who' says who can do it) ===\n" + open_roadmap(),
+        "=== Newest CHANGELOG entry (start) ===\n" + newest_changelog_entry()[:1500],
     ])
+
+
+def current_handoff():
+    text = read_project("HANDOFF.md")
+    cut = text.find("\n## Previous")
+    return (text[:cut] if cut > 0 else text)[:6000]
+
+
+def open_roadmap():
+    """The phases in progress and their unfinished items, one line each, with who can do them."""
+    try:
+        data = json.loads(read_project("docs/roadmap.json"))
+    except ValueError:
+        return "(docs/roadmap.json could not be read)"
+    lines = []
+    for phase in sorted(data.get("phases", []), key=lambda p: p.get("order", 0)):
+        if phase.get("state") != "next":
+            continue
+        items = [i for i in phase.get("items", []) if i.get("status") != "done"]
+        lines.append(f"{phase.get('id')} {phase.get('title')} ({phase.get('version', '')}): {len(items)} open")
+        for item in sorted(items, key=lambda i: i.get("order", 0)):
+            lines.append(f"  - {item['id']} [{item.get('who', '?')}] {item['title']}")
+    planned = [p for p in data.get("phases", []) if p.get("state") == "planned"]
+    if planned:
+        lines.append("Later phases (planned): " + "; ".join(f"{p['id']} {p['title']}" for p in planned))
+    return "\n".join(lines) or "(no open work)"
 
 
 def read_directive():
@@ -677,8 +730,18 @@ def tree_text(team):
     return "\n".join(lines)
 
 
-def past_archives(limit, skip_run):
-    if limit <= 0 or not RUNS_DIR.exists():
+def past_archives(limit, skip_run, summaries=False):
+    """What a member remembers of earlier nights: one line per night (lean), or the start of each run record."""
+    if limit <= 0:
+        return []
+    if summaries:
+        path = MEMORY_DIR / "night_summaries.md"
+        lines = [l for l in path.read_text(encoding="utf-8", errors="replace").splitlines() if l.startswith("- ")] \
+            if path.exists() else []
+        lines = [l for l in lines if f"run {skip_run}:" not in l]
+        if lines:
+            return ["\n".join(lines[-limit:])]
+    if not RUNS_DIR.exists():
         return []
     out = []
     for run_dir in sorted((p for p in RUNS_DIR.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True):
@@ -692,6 +755,11 @@ def past_archives(limit, skip_run):
         if len(out) >= limit:
             break
     return out
+
+
+def night_number(run_dir):
+    """Tonight's night number: how many night shifts have been started, this one included."""
+    return sum(1 for p in RUNS_DIR.iterdir() if p.is_dir() and re.match(r"^\d{8}-\d{6}$", p.name)) if RUNS_DIR.exists() else 1
 
 
 def notes_path(role):
@@ -754,6 +822,13 @@ class Shift:
         self.minutes, self.notes = "", {}
         self.meetings_held, self.mark = 0, 0
         self.tests = ""   # the latest Godot results from this PC
+        self.lane, self.door, self.stuck = "full", "two-way", False
+        self.night = night_number(run_dir)
+        self.results = {}  # meeting type -> what it concluded (the backbrief, the bar raiser's findings, the andon decision)
+
+    @property
+    def lean(self):
+        return self.settings["lean"]
 
     def team_notes(self, role):
         reach = self.settings["report_reach"]
@@ -774,14 +849,22 @@ class Shift:
             parts.append("LATEST MEETING MINUTES:\n" + clip(self.minutes, 5000))
         if self.notes.get(role):
             parts.append("CONCLUSIONS FOR YOUR AREA FROM THE MEETING:\n" + "\n".join(f"- {n}" for n in self.notes[role]))
-        records = past_archives(team[role]["memory_runs"], self.run_dir.name)
+        records = past_archives(team[role]["memory_runs"], self.run_dir.name, self.lean["summary_memory"])
         if records:
-            parts.append(f"YOUR MEMORY OF THE LAST {len(records)} RUN(S):\n" + "\n\n".join(records))
+            parts.append(f"YOUR MEMORY OF EARLIER NIGHTS:\n" + "\n\n".join(records))
         if notes_path(role).exists():
-            parts.append("YOUR OWN NOTES FROM EARLIER MEETINGS:\n" + notes_path(role).read_text(encoding="utf-8", errors="replace")[-12000:])
+            keep = 3000 if self.lean["summary_memory"] else 12000
+            parts.append("YOUR OWN NOTES FROM EARLIER MEETINGS:\n" + notes_path(role).read_text(encoding="utf-8", errors="replace")[-keep:])
         return "\n\n".join(parts)
 
-    def step(self, role, kind, title, description, expected, inputs, critical=False):
+    def skip(self, role, kind, title, reason):
+        """Show a step the studio skipped on purpose (no AI call), so the steps list explains itself."""
+        record = STATE.add_step(role, kind, title)
+        record["detail"] = reason
+        STATE.finish_step(record, "skipped")
+        log(f"{role}: {reason}")
+
+    def step(self, role, kind, title, description, expected, inputs, critical=False, words=0, blind=False):
         """Run one step for a role. Returns its text, or None if the role is off, over budget or (non-critical) failed."""
         check_stop()
         check_run_budget()
@@ -806,15 +889,25 @@ class Shift:
             if critical:
                 raise BudgetReached(f"The {title_of(role)}'s budget is used up ({over}) and the night shift cannot go on without it.")
             return None
-        inputs = dict(inputs, context=self.context, team_notes=self.team_notes(role))
-        description += ("\n\nYOUR PLACE IN THE TEAM, WHAT THEY SENT YOU, AND YOUR MEMORY:\n{team_notes}"
-                        "\n\nPROJECT CONTEXT:\n{context}")
+        if words and self.lean["short_answers"]:
+            expected += f" At most {words} words."
+        persona = td.role_prompt(team_now()[0], role)
+        notes = "(a blind poll: you answer on your own, without the team's reports)" if blind else self.team_notes(role)
+        inputs = dict(inputs, context=self.context, team_notes=notes, my_role=persona["role"], my_goal=persona["goal"],
+                      my_backstory=persona["backstory"])
+        if self.lean["cache_order"]:
+            # the shared part first, identical for every member, so the provider can bill it as cached input
+            description = ("PROJECT CONTEXT (shared by the whole team):\n{context}\n\n=== YOUR TASK ===\nYou are the "
+                           "{my_role}. Your goal: {my_goal}\n{my_backstory}\n\n" + description +
+                           "\n\nYOUR PLACE IN THE TEAM, WHAT THEY SENT YOU, AND YOUR MEMORY:\n{team_notes}")
+        else:
+            description += ("\n\nYOUR PLACE IN THE TEAM, WHAT THEY SENT YOU, AND YOUR MEMORY:\n{team_notes}"
+                            "\n\nPROJECT CONTEXT:\n{context}")
         # keep what this member was given, so the user can inspect the step (the shared project context is left out)
         try:
             shown = description.format(**dict(inputs, context=f"(project context: {len(self.context):,} characters, the same for every step)"))
         except (KeyError, IndexError, ValueError):
             shown = description
-        persona = td.role_prompt(team_now()[0], role)
         prompt_name = f"{record['n']:02d}_{kind}.prompt.md"
         (self.run_dir / prompt_name).write_text(
             f"# {title}\n\nMember: {title_of(role)} ({persona['role']})\nGoal: {persona['goal']}\nBackstory: {persona['backstory']}"
@@ -822,7 +915,7 @@ class Shift:
         record["prompt"] = prompt_name
         STATE.write()
         try:
-            text, used, usage = run_stage(role, description, expected, inputs)
+            text, used, usage = run_stage(role, description, expected, inputs, shared_persona=self.lean["cache_order"])
         except StopRequested:
             STATE.finish_step(record, "stopped")
             raise
@@ -839,93 +932,139 @@ class Shift:
         self.history.append((role, title, text))
         return text
 
-    def meeting(self, m):
-        """A meeting as set in the dashboard. The host asks each attendee a question and they answer; the recorder
-        (the archivist by default) writes minutes with precise conclusions for each member's area; the meeting
-        reconvenes on those minutes as many times as set; the recorder writes the final minutes and sends them out."""
-        if not m["enabled"]:
-            return
+    def meeting(self, m, work):
+        """Hold one meeting of the types in team_defaults.MEETING_TYPES. `work` holds what the meeting needs:
+        brief, design, code_output, bug_report. Returns what it concluded, or None."""
         team, settings = team_now()
-        if m["host"] not in team:
-            return
-        host = m["host"]
-        recorder = m["recorder"] if m["recorder"] in team else host
+        kind, label, who = m["type"], m["name"], m.get("members", {})
+        info = td.MEETING_TYPES[kind]
+        trigger = info.get("trigger")
+        if not m["enabled"]:
+            return None
+        if trigger == "stuck" and not self.stuck:
+            return None
+        if trigger == "one_way_door" and self.door != "one-way":
+            return None
+        if not trigger and (self.lane == "fast" or not td.meeting_held(m, self.night)):
+            if self.lane != "fast":
+                log(f"{label}: not due tonight (held every {m['every']} nights; this is night {self.night})")
+            return None
+        if trigger and td.meeting_calls(team, m):
+            STATE.set(planned_steps=STATE.data["planned_steps"] + td.meeting_calls(team, m))  # pulled: now planned
         self.meetings_held += 1
-        n, label = self.meetings_held, m["name"]
-        attendees = td.meeting_attendees(team, m)
+        n = self.meetings_held
+        agenda = m["agenda"] or ""
+        log(f"meeting {n}: {label} ({info['name']})")
+        since = "\n\n".join(f"{title_of(r)} - {t}:\n{clip(x, 2500)}" for r, t, x in self.history[self.mark:]) \
+            or "(no new work since the last meeting)"
         keys = ", ".join(td.order(team))
-        work = "\n\n".join(f"{title_of(r)} - {t}:\n{clip(x, 3000)}" for r, t, x in self.history[self.mark:])
-        work = work or "(no new work since the last meeting)"
-        agenda = m["agenda"] or "Tonight's task: what each member found, what blocks them, and what each does next."
-        log(f"meeting {n} ({label}): host {host}, recorder {recorder}; attendees: {', '.join(attendees) or 'none'}")
-        minutes_prompt = (
-            "You record the meeting ({label}). Write precise minutes of what was said and decided. Then write the "
-            "conclusions for each member's working area, one per line, in the form FOR role_key: conclusion (at most "
-            "{bullets} per member; concrete and actionable; only members who need one). End with a line DECISIONS: "
-            "and a line OPEN: for what is still undecided. Valid role keys: {keys}.\n\nAGENDA:\n{agenda}\n\nMEETING:\n{transcript}")
-        minutes_expected = "Minutes, then FOR role_key: conclusion lines, then DECISIONS and OPEN."
-        if m["style"] == "check_in" or not attendees:
-            minutes = self.step(recorder, f"meeting{n}_minutes", f"{label}: {title_of(recorder)} writes the minutes",
-                                description=minutes_prompt, expected=minutes_expected,
-                                inputs={"label": label, "bullets": str(settings["relay_bullets"]), "keys": keys,
-                                        "agenda": agenda, "transcript": work})
-        else:
-            asks = self.step(
-                host, f"meeting{n}_questions", f"{label}: {title_of(host)} opens with questions",
-                description=("You host a team meeting ({label}). Agenda: {agenda}\n\nRead the work since the last meeting. Write "
-                             "one question for each attendee that moves the task on, catches a risk, or links their work to "
-                             "someone else's. Write exactly one line per attendee: ASK role_key: question. Attendees (role "
-                             "keys): {attendees}.\n\nWORK SINCE THE LAST MEETING:\n{work}"),
-                expected="One line per attendee, in the form ASK role_key: question.",
-                inputs={"label": label, "agenda": agenda, "attendees": ", ".join(attendees), "work": work})
-            questions = {}
-            for key, question in re.findall(r"^\s*ASK\s+([a-z0-9_]+)\s*:\s*(.+)$", asks or "", re.M):
-                if key in attendees and key not in questions:
-                    questions[key] = question.strip()
-            answers = []
-            for key in attendees:
-                if key not in questions:
-                    continue
+        result = None
+
+        if kind == "silent_read":
+            result = self.step(
+                who.get("recorder"), f"meeting{n}_silent_read", f"{label}: {title_of(who.get('recorder'))} reads the work and sends the minutes",
+                description=("Silent Read ({label}). Nobody talks: you read everything the team wrote since the last meeting "
+                             "and write the minutes. First DECISIONS: (what is settled), then one line per member who needs "
+                             "it in the form FOR role_key: conclusion (at most {bullets} per member, concrete and "
+                             "actionable), then OPEN: (what is still undecided). Valid role keys: {keys}.{agenda}"
+                             "\n\nWHAT THE TEAM WROTE:\n{since}"),
+                expected="DECISIONS, FOR role_key lines, OPEN.", words=300,
+                inputs={"label": label, "bullets": str(settings["relay_bullets"]), "keys": keys, "since": since,
+                        "agenda": f"\n\nAGENDA: {agenda}" if agenda else ""})
+            self.keep_minutes(result, label, n, [who.get("recorder")])
+
+        elif kind == "backbrief":
+            doer, approver = who.get("doer"), who.get("approver")
+            said = self.step(
+                doer, f"meeting{n}_backbrief", f"{label}: {title_of(doer)} says back the plan",
+                description=("Backbrief ({label}). Before you build, say back the order in your own words so a mistake is "
+                             "caught now, not after the expensive build. Read the files you name with your tools. Write "
+                             "exactly these lines: INTENT: (what the change is for), FILES: (each file you will change), "
+                             "NOT TOUCHING: (what you will leave alone), RISK: (the riskiest part), CHECK: (how the result "
+                             "can be checked).{agenda}\n\nBRIEF:\n{brief}\n\nREFINED BRIEF:\n{design}"),
+                expected="Five lines: INTENT, FILES, NOT TOUCHING, RISK, CHECK.", words=150,
+                inputs={"label": label, "brief": work.get("brief", ""), "design": work.get("design", ""),
+                        "agenda": f"\n\nAGENDA: {agenda}" if agenda else ""})
+            if said:
                 answer = self.step(
-                    key, f"meeting{n}_{key}", f"{label}: {title_of(key)} answers the {title_of(host)}",
-                    description=("You are in a team meeting ({label}). The {host_title} asks you: {question}\n\nAnswer from "
-                                 "your own role and work. Say what you need from others, if anything.\n\nYOUR WORK SO FAR THIS "
-                                 "RUN:\n{own_work}"),
-                    expected="A short answer, at most {answer_words} words.",
-                    inputs={"label": label, "host_title": title_of(host), "question": questions[key],
-                            "answer_words": str(settings["answer_words"]),
-                            "own_work": clip(self.latest.get(key, "(you have not worked yet in this run)"), 4000)})
+                    approver, f"meeting{n}_backbrief_answer", f"{label}: {title_of(approver)} answers GO or corrects",
+                    description=("Backbrief ({label}). The {doer_title} said back tonight's order. Compare it with the brief. "
+                                 "Answer GO on the first line if it is right. Otherwise write CORRECT on the first line and "
+                                 "then each correction on its own line.\n\nBRIEF:\n{brief}\n\nWHAT THEY SAID BACK:\n{said}"),
+                    expected="GO, or CORRECT followed by the corrections.", words=120,
+                    inputs={"label": label, "doer_title": title_of(doer), "brief": work.get("brief", ""), "said": said})
+                result = f"{said}\n\nANSWER FROM THE {title_of(approver).upper()}:\n{answer or 'GO (no answer)'}"
+
+        elif kind == "bar_raiser":
+            outsider = who.get("reviewer")
+            result = self.step(
+                outsider, f"meeting{n}_bar_raiser", f"{label}: {title_of(outsider)} looks for how it would fail",
+                description=("Bar Raiser ({label}). You did not work on this change, so you see it fresh. Assume it was "
+                             "merged and failed in the game. Read the files it changes with your tools, then name the three "
+                             "likeliest reasons it failed, each with file, line and the symptom a player would see. "
+                             "Symptoms only: do not rewrite the code. Say NONE FOUND if you truly see no risk.{agenda}"
+                             "\n\nBRIEF:\n{brief}\n\nTHE CHANGE:\n{code_output}"),
+                expected="Up to three numbered failure reasons with file, line and symptom, or NONE FOUND.", words=250,
+                inputs={"label": label, "brief": work.get("brief", ""), "code_output": work.get("code_output") or "(no code)",
+                        "agenda": f"\n\nAGENDA: {agenda}" if agenda else ""}, blind=True)
+
+        elif kind == "andon":
+            recorder, approver = who.get("recorder"), who.get("approver")
+            report = self.step(
+                recorder, f"meeting{n}_andon", f"{label}: {title_of(recorder)} pulls the cord",
+                description=("Andon Cord ({label}). The work is stuck: {why}. Write exactly four lines: SITUATION: what is "
+                             "wrong now. BACKGROUND: what was tried tonight. ASSESSMENT: why it is still failing. "
+                             "RECOMMENDATION: publish as a draft with a warning, or stop and leave it for the next night, and "
+                             "why.\n\nLATEST BUG REPORT:\n{bug_report}\n\nGODOT TESTS:\n{tests}"),
+                expected="Four lines: SITUATION, BACKGROUND, ASSESSMENT, RECOMMENDATION.", words=150,
+                inputs={"label": label, "why": self.stuck_reason, "bug_report": clip(work.get("bug_report", ""), 4000),
+                        "tests": self.tests or "(not run)"})
+            decision = self.step(
+                approver, f"meeting{n}_andon_decision", f"{label}: {title_of(approver)} decides",
+                description=("Andon Cord ({label}). Read the report and decide. The first line must be exactly SHIP-DRAFT "
+                             "(open the draft PR with a clear warning for the user) or STOP (publish nothing; the next night "
+                             "picks it up). Then one line saying why.\n\nREPORT:\n{report}"),
+                expected="SHIP-DRAFT or STOP, then one line why.", words=60,
+                inputs={"label": label, "report": report or self.stuck_reason})
+            stop = bool(decision and re.match(r"\s*STOP", decision, re.I))
+            result = f"{report or ''}\n\nDECISION: {'STOP' if stop else 'SHIP-DRAFT'}\n{decision or '(no answer: ship as a draft)'}"
+            self.results["andon_stop"] = stop
+            remember("open_bugs.md", f"Andon Cord pulled in run {self.run_dir.name}:\n{result}")
+
+        elif kind == "delphi":
+            panel = [k for k in who.get("panel", []) if k in team]
+            recorder = who.get("recorder")
+            question = agenda or ("Tonight's task is a one-way door (hard to undo). Should the team do it tonight, and how "
+                                  "should it be done to keep it safe? Give your answer and your single strongest reason.")
+            answers = []
+            for key in panel:
+                answer = self.step(
+                    key, f"meeting{n}_delphi_{key}", f"{label}: {title_of(key)} answers on its own",
+                    description=("Delphi Poll ({label}). Answer the question below on your own: you cannot see the others' "
+                                 "answers. First line: your answer. Then your reasons and what would change your mind."
+                                 "\n\nQUESTION:\n{question}\n\nTONIGHT'S BRIEF:\n{brief}"),
+                    expected="Your answer on the first line, then reasons.", words=150,
+                    inputs={"label": label, "question": question, "brief": work.get("brief", "")}, blind=True)
                 if answer:
-                    answers.append(f"{title_of(key)} was asked: {questions[key]}\nAnswer: {answer}")
-            transcript = work + "\n\nQUESTIONS AND ANSWERS:\n" + ("\n\n".join(answers) or "(no answers)")
-            minutes = self.step(recorder, f"meeting{n}_minutes", f"{label}: {title_of(recorder)} writes the minutes",
-                                description=minutes_prompt, expected=minutes_expected,
-                                inputs={"label": label, "bullets": str(settings["relay_bullets"]), "keys": keys,
-                                        "agenda": agenda, "transcript": transcript})
-            for round_no in range(1, m["reconvene"] + 1):
-                if not minutes:
-                    break
-                conclusions = self.parse_conclusions(minutes)
-                replies = []
-                for key in attendees:
-                    reply = self.step(
-                        key, f"meeting{n}_reconvene{round_no}_{key}", f"{label}: {title_of(key)} responds to the minutes (round {round_no})",
-                        description=("The meeting reconvenes ({label}). Read the minutes and the conclusions for your area. "
-                                     "Say whether they are right, correct anything that is wrong, and state exactly what you "
-                                     "will do next.\n\nMINUTES:\n{minutes}\n\nCONCLUSIONS FOR YOUR AREA:\n{mine}"),
-                        expected="A short reply, at most {answer_words} words.",
-                        inputs={"label": label, "minutes": clip(minutes, 6000), "answer_words": str(settings["answer_words"]),
-                                "mine": "\n".join(conclusions.get(key, [])) or "(none for you)"})
-                    if reply:
-                        replies.append(f"{title_of(key)}: {reply}")
-                minutes = self.step(
-                    recorder, f"meeting{n}_minutes_r{round_no}", f"{label}: {title_of(recorder)} writes the final minutes (round {round_no})",
-                    description=("The meeting reconvened on your minutes. Update them with the members' corrections and "
-                                 "commitments. " + minutes_prompt),
-                    expected=minutes_expected,
-                    inputs={"label": label, "bullets": str(settings["relay_bullets"]), "keys": keys, "agenda": agenda,
-                            "transcript": "PREVIOUS MINUTES:\n" + clip(minutes, 6000) + "\n\nREPLIES:\n" + ("\n\n".join(replies) or "(none)")}) or minutes
+                    answers.append(answer)
+            if answers:
+                anonymous = "\n\n".join(f"PANELLIST {chr(65 + i)}:\n{a}" for i, a in enumerate(answers))
+                result = self.step(
+                    recorder, f"meeting{n}_delphi_merge", f"{label}: {title_of(recorder)} merges the answers",
+                    description=("Delphi Poll ({label}). Merge the anonymous answers. Write AGREED: (where they agree), "
+                                 "SPLIT: (where they differ, keeping the minority view and its reason), DECISIONS: (what the "
+                                 "team should do), and FOR role_key: conclusion lines for members who need one. Valid role "
+                                 "keys: {keys}.\n\nQUESTION:\n{question}\n\nANSWERS:\n{answers}"),
+                    expected="AGREED, SPLIT, DECISIONS and FOR role_key lines.", words=300,
+                    inputs={"label": label, "question": question, "answers": anonymous, "keys": keys})
+                self.keep_minutes(result, label, n, [recorder])
+
+        if result:
+            self.results[kind] = result
         self.mark = len(self.history)
+        return result
+
+    def keep_minutes(self, minutes, label, n, keepers):
         if not minutes:
             return
         self.minutes = minutes
@@ -933,10 +1072,10 @@ class Shift:
         STATE.set(relay=minutes, notes={k: "\n".join(v) for k, v in self.notes.items()})
         entry = f"## Run {self.run_dir.name}, meeting {n} ({label})\n{minutes}\n"
         remember("minutes.md", entry)
-        for keeper in {host, recorder}:   # the host (visionary) and the recorder keep the minutes in their memory
+        for keeper in {k for k in keepers if k in self.team}:
             with open(notes_path(keeper), "a", encoding="utf-8") as handle:
                 handle.write("\n" + entry)
-            trim_notes(keeper, team[keeper]["memory_runs"])
+            trim_notes(keeper, self.team[keeper]["memory_runs"])
 
     def parse_conclusions(self, minutes):
         out = {}
@@ -945,10 +1084,12 @@ class Shift:
                 out.setdefault(key, []).append(text.strip())
         return out
 
-    def meetings_at(self, when):
-        for m in self.settings["meetings"]:
+    def meetings_at(self, when, **work):
+        for m in team_now()[1]["meetings"]:
             if m["when"] == when:
-                self.meeting(m)
+                self.meeting(m, work)
+
+    stuck_reason = ""
 
     def custom_steps(self, phase, so_far):
         """The members the user created for this phase. Returns [(title, text)]."""
@@ -1042,7 +1183,8 @@ def main():
         pass
     team, settings = team_now()
     carry = load_carry(RESUME_FROM)
-    STATE = RunState(run_dir, team, settings, max(0, td.plan_count(team, settings) - len(carry)))
+    STATE = RunState(run_dir, team, settings,
+                     max(0, td.plan_count(team, settings, "full", night_number(run_dir), with_triggered=False) - len(carry)))
     STATE.set(resumed_from=RESUME_FROM if carry else "", outcome="", pr="", report="")
     if carry:
         log(f"Continuing run {RESUME_FROM}: {len(carry)} finished steps will be reused at no cost.")
@@ -1065,34 +1207,56 @@ def main():
         raise
 
 
+BRIEF_CONTRACT = (
+    "Write the dispatch contract, exactly these lines and nothing else:\n"
+    "TASK: <roadmap task id> <task title>\n"
+    "LANE: FAST or FULL\n"
+    "DOOR: ONE-WAY or TWO-WAY (ONE-WAY means hard to undo: save files, data formats, ownership of hot files, deleting things)\n"
+    "GOAL: <one sentence: what changes for the player or the project>\n"
+    "FILES: <the files to read or change, comma-separated>\n"
+    "DONE WHEN: <how anyone can check it is done>\n"
+    "LEAVE TO THE USER: <what needs a human playtest, a look at the screen or an art approval, or 'nothing'>\n"
+    "WHY: <one line: why this task tonight>\n{lanes}")
+LANE_RULE = ("Write LANE: FAST only for a small, reversible fix in one or two files that needs no design or art decision; "
+             "the night then skips planning and meetings. Anything else is LANE: FULL.")
+
+
 def night_shift(run_dir, team, settings, carry):
     today = datetime.now().strftime("%Y-%m-%d")
     directive = read_directive()
-    context = build_context(settings["handoff_chars"])
+    context = build_context(settings)
     current = current_version()
     log(f"Project version {current}. Starting the Night Shift. Run folder: {run_dir}")
     log("Team: " + "; ".join(f"{k} reports to {team[k]['reports_to'] or 'the user'}" for k in td.order(team)))
     shift = Shift(run_dir, team, settings, context, carry)
-    last_report = recent_memory("boss_reports.md", 6000) or "(no earlier report)"
+    lean = settings["lean"]
+    STATE.set(night=shift.night, lean=[k for k, v in lean.items() if v])
+    log(f"Night {shift.night}. Cost savers on: {', '.join(k for k, v in lean.items() if v) or 'none'}. "
+        f"Shared context: about {len(context) // 4:,} tokens per call.")
+    last_report = recent_memory("boss_reports.md", 3000 if lean["summary_memory"] else 6000) or "(no earlier report)"
 
-    # ---- The boss (or the chosen lead) picks the task, picking up from the last report ----
+    # ---- 1. The boss (or the chosen lead) picks the task: the dispatch contract ----
     lead = next((k for k in [settings["lead"], "reviewer", "manager"] if k in team and role_enabled(k)), settings["lead"])
     brief = shift.step(
         lead, "brief", f"{title_of(lead)} picks the task",
         description=("You lead tonight's night shift. Read the project context, the directive and your last report to the "
                      "user. If the last night shift left work unfinished, continue it unless the directive says otherwise. "
-                     "Before you choose, check the repo with your tools: list the project files, read the roadmap's 'next' "
-                     "tasks, and search for any script the directive touches. Never guess what a file contains. Name the "
-                     "files you read. Choose the single task marked 'next' in docs/roadmap.json that best fits. Write a "
-                     "three-point technical brief whose first line names the task id. Do not choose work reserved for "
-                     "another agent. Do not build anything in docs/DESIGN_PROPOSALS.md unless the directive asks for it. "
-                     "{abilities} Choose a task, or the part of a task, that the team can finish; leave anything that "
-                     "needs a human playtest, a look at the screen or an art approval to the user and say so in your "
-                     "brief. Follow what the user told you in the chat."
+                     "Before you choose, check the repo with your tools: read the files the task touches. Never guess what "
+                     "a file contains. Choose the single open roadmap task marked [team] that best fits. Do not choose work "
+                     "reserved for another agent or marked [you]. Do not build anything in docs/DESIGN_PROPOSALS.md unless "
+                     "the directive asks for it. {abilities} Choose a task, or the part of a task, that the team can finish. "
+                     "Follow what the user told you in the chat.\n\n{brief_format}"
                      "\n\nDIRECTIVE:\n{directive}\n\nYOUR LAST REPORT TO THE USER:\n{last_report}"
                      "\n\nRECENT CHAT WITH THE USER:\n{chat}"),
-        expected="A three-point technical brief whose first line names one roadmap task id.",
-        inputs={"directive": directive, "last_report": last_report, "chat": recent_chat(12, 5000),
+        expected=("The dispatch contract, line by line." if lean["short_answers"] else
+                  "A three-point technical brief whose first line names one roadmap task id."),
+        words=250,
+        inputs={"brief_format": BRIEF_CONTRACT.replace("{lanes}", LANE_RULE if lean["fast_lane"] else "Always write LANE: FULL.")
+                if lean["short_answers"] else "Write a three-point technical brief whose first line names the task id, "
+                "then a line DOOR: ONE-WAY or DOOR: TWO-WAY (ONE-WAY means hard to undo)." +
+                (" Add a line LANE: FAST for a small, reversible fix in one or two files, otherwise LANE: FULL."
+                 if lean["fast_lane"] else ""),
+                "directive": directive, "last_report": last_report, "chat": recent_chat(12, 5000),
                 "abilities": ("The team reads and edits files, and the studio runs the project's automated Godot 4.7.2 "
                               "test suites on the user's PC after each build; nobody can playtest, look at the screen or "
                               "approve art." if settings["godot_path"] and settings["godot_when"] != "off" else
@@ -1100,10 +1264,126 @@ def night_shift(run_dir, team, settings, carry):
                               "or approve art.")}, critical=True)
     if not brief:
         raise RuntimeError("Nobody could pick the task: the lead is switched off.")
-    STATE.set(task=brief.strip().splitlines()[0][:200])
-    shift.meetings_at("start")
+    task_line = next((l for l in brief.strip().splitlines() if l.strip()), "")
+    STATE.set(task=re.sub(r"^\s*TASK\s*:\s*", "", task_line)[:200])
+    if lean["fast_lane"] and re.search(r"^\W*LANE\s*:\s*\W*FAST", brief, re.M | re.I):
+        shift.lane = "fast"
+    if re.search(r"^\W*DOOR\s*:\s*\W*ONE[- ]WAY", brief, re.M | re.I):
+        shift.door = "one-way"
+    if shift.lane == "fast":   # fewer steps tonight
+        done = len(STATE.data["steps"])
+        STATE.set(planned_steps=done + 1 + max(0, td.plan_count(team, settings, "fast", shift.night, False) - 1 - len(shift.carry)))
+    STATE.set(lane=shift.lane, door=shift.door)
+    log(f"Lane: {shift.lane.upper()}; door: {shift.door}")
+    shift.meetings_at("start", brief=brief)
 
-    # ---- Planning ----
+    # ---- 2. Planning (the fast lane skips it: the brief is the plan) ----
+    design, art_notes, extra_planning = brief, "", ""
+    if shift.lane == "fast":
+        shift.skip("manager", "planning_skipped", "Planning is skipped (fast lane)",
+                   "the boss marked tonight's task LANE: FAST, so the brief goes straight to the programmer")
+    else:
+        design, art_notes, extra_planning = planning(shift, lead, brief)
+        shift.meetings_at("after_planning", brief=brief, design=design)
+    shift.meetings_at("before_build", brief=brief, design=design)
+    backbrief = shift.results.get("backbrief", "")
+
+    # ---- 3. Build, then the fix loop: test -> check -> bug report -> fix, until clean or out of rounds ----
+    code_output, bug_report = "", ""
+    if role_enabled("programmer"):
+        code_output = shift.step(
+            "programmer", "code_r0", f"{title_of('programmer')} writes the code",
+            description=("Before you write, read every file you will change in full, using your tools (page long files with "
+                         "start_line). Each FILE block must contain the complete updated file, and you must not change lines "
+                         "you did not read. Implement the brief in the Godot project. Work only on the chosen roadmap task. "
+                         "Follow the art notes, the backbrief answer and the meeting conclusions for your area where they "
+                         "apply. Follow the output format below exactly.\n\nOUTPUT FORMAT:\n{protocol}\n\nBRIEF:\n{design}"
+                         "\n\nBACKBRIEF:\n{backbrief}\n\nART NOTES:\n{art_notes}\n\nOTHER PLANNING:\n{extra}"),
+            expected="File blocks, one changelog entry block and any roadmap status lines, in the required format.",
+            inputs={"protocol": PROTOCOL, "design": design, "backbrief": backbrief or "(none)",
+                    "art_notes": art_notes or "(none)", "extra": extra_planning or "(none)"},
+            critical=True) or ""
+        code_output, bug_report = fix_loop(shift, brief, code_output)
+    else:
+        log("programmer: switched off in the dashboard, so no code is written this run")
+    if code_output:
+        shift.meetings_at("after_build", brief=brief, design=design, code_output=code_output, bug_report=bug_report)
+
+    # ---- 4. Review: the user's review members, the Bar Raiser, then the boss ----
+    reviewers = shift.custom_steps("review", f"BRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output or '(no code)'}\n\nBUG REPORT:\n{bug_report}")
+    if code_output:
+        shift.meetings_at("before_review", brief=brief, design=design, code_output=code_output, bug_report=bug_report)
+    outside = shift.results.get("bar_raiser", "")
+    review = shift.step(
+        "reviewer", "review", f"{title_of('reviewer')} reviews everything",
+        description=("Use your tools to read each original file the programmer changed, and check the output against what is "
+                     "really there. Review the change against the brief, the roadmap task and AGENTS.md. Weigh the final bug "
+                     "report, the Bar Raiser's failure reasons and the review reports. Find real defects and rule breaks: a "
+                     "missing changelog entry, unsigned work, claims that code was tested, edits to art or hot files. Start "
+                     "your answer with APPROVE or REVISE, then the issues ranked by severity.\n\nBRIEF:\n{brief}"
+                     "\n\nPROGRAMMER OUTPUT:\n{code_output}\n\nFINAL BUG REPORT:\n{bug_report}\n\nGODOT TESTS ON THE USER'S "
+                     "PC (latest):\n{tests}\n\nBAR RAISER:\n{outside}\n\nREVIEW REPORTS:\n{reviews}"),
+        expected="A verdict line (APPROVE or REVISE) followed by severity-ranked issues.", words=400,
+        inputs={"brief": brief, "code_output": code_output or "(no code this run)", "bug_report": bug_report or "(no bug report)",
+                "tests": shift.tests or "(not run)", "outside": outside or "(no Bar Raiser tonight)",
+                "reviews": "\n\n".join(f"FROM {t.upper()}:\n{x}" for t, x in reviewers) or "(none)"}) \
+        or "(not reviewed: the Boss is switched off)"
+    notes = "\n\n".join(f"{title_of(r)} - {t}:\n{clip(x, 2000)}" for r, t, x in shift.history if r != "programmer")
+    archive = shift.step(
+        "archivist", "archive", f"{title_of('archivist')} records the night",
+        description=("Write a plain record of this night: the task, the lane, what each member decided, what the meetings "
+                     "concluded, the bugs found and fixed, the boss's verdict, and one lesson for next time. Do not repeat "
+                     "the code. End with one line that starts SUMMARY: and sums up the night in at most 30 words; the team "
+                     "remembers earlier nights by that line.\n\nMODELS USED:\n{models}\n\nNOTES FROM THE NIGHT:\n{notes}"),
+        expected="A short record in plain English, ending with a SUMMARY: line.", words=350,
+        inputs={"models": "\n".join(f"{k}: {v}" for k, v in PROVIDER_USED.items()), "notes": notes}) \
+        or f"Task: {task_line}\nVerdict: {review.splitlines()[0] if review else 'none'}"
+    (run_dir / "archive.md").write_text(archive, encoding="utf-8")
+    summary = re.search(r"^\W*SUMMARY\s*:\s*(.+)$", archive, re.M | re.I)
+    summary = summary.group(1).strip() if summary else \
+        f"{STATE.data.get('task', '')[:80]}; boss verdict {review.split(None, 1)[0] if review.strip() else 'none'}"
+    remember("night_summaries.md", f"- night {shift.night}, run {run_dir.name}: {clip(summary, 300)}")
+
+    # ---- 5. Publish (unless the Andon Cord said STOP), then the boss reports to the user ----
+    if shift.results.get("andon_stop"):
+        outcome, message = "held", ("The Andon Cord was pulled and the decision was STOP: nothing was published. The work "
+                                    "is in the run folder and the next night shift picks it up.")
+    else:
+        outcome, message = apply_and_publish(shift, brief, code_output, review, archive, current, today)
+    STATE.set(outcome=outcome, pr=message if "/pull/" in message else "")
+    log(message)
+    reporter = "reviewer" if role_enabled("reviewer") else lead
+    steps = "\n".join(f"- {s['title']}: {s['status']}" + (f" ({s['provider']})" if s.get("provider") else "")
+                      for s in STATE.data["steps"])
+    spend = (f"${STATE.data['spent_usd']:.2f} and {STATE.data['spent_tokens']:,} tokens so far; "
+             f"{STATE.data.get('spent_cached', 0):,} input tokens were billed as cached")
+    report = shift.step(
+        reporter, "boss_report", f"{title_of(reporter)} reports to you",
+        description=("You report to the user, who owns the studio. Write tonight's report in plain English, with these "
+                     "headings: 1. What was done tonight (who did what, with results and file names). 2. What is in progress "
+                     "or unfinished, and why. 3. What is next: the plan for the next night shift. 4. What you need from the "
+                     "user: decisions, approvals, answers (say plainly if nothing). 5. Problems and risks. 6. Spending. Use "
+                     "the meetings and the review. Do not claim anything was played in Godot.\n\nTASK:\n{brief}\n\nLANE: "
+                     "{lane}\n\nEVERY STEP:\n{steps}\n\nREVIEW:\n{review}\n\nANDON CORD:\n{andon}\n\nPUBLISHING:\n{publish}"
+                     "\n\nSPENDING:\n{spend}\n\nYOUR LAST REPORT:\n{last_report}"),
+        expected="A report with the six headings.", words=700,
+        inputs={"brief": brief, "lane": shift.lane, "steps": steps, "review": clip(review, 4000), "publish": message,
+                "andon": shift.results.get("andon", "(not pulled)"), "spend": spend, "last_report": clip(last_report, 2500)})
+    if report:
+        (run_dir / "boss_report.md").write_text(report, encoding="utf-8")
+        remember("boss_reports.md", f"## Run {run_dir.name}\n{report}")
+        STATE.set(report="boss_report.md")
+    else:
+        automatic_report(run_dir, "finished", "the boss could not write the report (switched off, over budget or failed)")
+    shift.meetings_at("end", brief=brief, code_output=code_output, bug_report=bug_report)
+    log(f"Run folder: {run_dir}")
+    print("\n########## SHIFT COMPLETE ##########")
+
+
+def planning(shift, lead, brief):
+    """The full lane's planning: work plan, ideas, design, art plan, coherence, and the user's planning members.
+    Returns (design, art_notes, extra_planning)."""
+    team = shift.team
     plan = ""
     if lead != "manager":
         plan = shift.step(
@@ -1111,16 +1391,16 @@ def night_shift(run_dir, team, settings, carry):
             description=("You run how the team works. Turn the brief into a work plan for tonight: for each switched-on "
                          "member, what they must do and hand over, and to whom. Keep everyone on the one task. Point out "
                          "any member whose work is not needed tonight.\n\nBRIEF:\n{brief}\n\nTHE TEAM:\n{tree}"),
-            expected="A work plan: one short section per team member.",
+            expected="A work plan: one short line per team member.", words=250,
             inputs={"brief": brief, "tree": tree_text(team)}) or ""
     ideas = shift.step(
         "visionary", "ideas", f"{title_of('visionary')} thinks ahead",
         description=("Think ahead beyond the brief. Using your tools, read the art and design docs the task touches, then "
                      "propose up to three bold, outside-the-box ideas for its art and gameplay that fit the project's "
-                     "direction. Mark each idea as optional. Use your memory of earlier runs. Do not write code."
+                     "direction. Mark each idea as optional. Use your memory of earlier nights. Do not write code."
                      "\n\nBRIEF:\n{brief}\n\nWORK PLAN:\n{plan}"),
-        expected="Up to three optional ideas, each with a one-line reason and the doc it draws on.",
-        inputs={"brief": brief, "plan": plan or "(none)"}) or "(the Visionary did not work this run)"
+        expected="Up to three optional ideas, each with a one-line reason and the doc it draws on.", words=250,
+        inputs={"brief": brief, "plan": plan or "(none)"}) or "(the Visionary did not work tonight)"
     design = shift.step(
         "designer", "design", f"{title_of('designer')} refines the brief",
         description=("Before you refine, read the scripts and docs the chosen task touches, using your tools, and name them. "
@@ -1128,7 +1408,7 @@ def night_shift(run_dir, team, settings, carry):
                      "mechanics. Where the roadmap or the user has not decided a design point, write it as a question. "
                      "Adopt a visionary idea only where the roadmap supports it.\n\nBRIEF:\n{brief}\n\nWORK PLAN:\n{plan}"
                      "\n\nVISIONARY IDEAS:\n{ideas}"),
-        expected="A refined brief, plus a list of open design questions.",
+        expected="A refined brief, plus a list of open design questions.", words=400,
         inputs={"brief": brief, "plan": plan or "(none)", "ideas": ideas}) or brief
     art_plan = shift.step(
         "art_director", "art_plan", f"{title_of('art_director')} writes the art plan",
@@ -1136,146 +1416,108 @@ def night_shift(run_dir, team, settings, carry):
                      "the task touches. Write the art plan for this task: what must be drawn or changed, and the visual "
                      "rules each piece must follow. Never change files under art/; new art always needs the user's "
                      "approval. Say so plainly if no art change is needed.\n\nREFINED BRIEF:\n{design}\n\nVISIONARY IDEAS:\n{ideas}"),
-        expected="An art plan, or 'no art change needed'.",
-        inputs={"design": design, "ideas": ideas}) or "(no art plan this run)"
+        expected="An art plan, or 'no art change needed'.", words=250,
+        inputs={"design": design, "ideas": ideas}) or "(no art plan tonight)"
     art_notes = shift.step(
         "art_polish", "art_polish", f"{title_of('art_polish')} checks coherence",
         description=("Check the art plan against docs/ART_DIRECTION.md and the existing art docs. Read the files with your "
                      "tools before you judge them. Find clashes in style, palette or naming, and say how to fix each."
                      "\n\nART PLAN:\n{art_plan}"),
-        expected="Coherence notes: approved items, and a fix for each clash.",
+        expected="Coherence notes: approved items, and a fix for each clash.", words=200,
         inputs={"art_plan": art_plan}) or art_plan
     planners = shift.custom_steps("planning", f"BRIEF:\n{brief}\n\nREFINED BRIEF:\n{design}\n\nART NOTES:\n{art_notes}")
-    extra_planning = "\n\n".join(f"FROM {t.upper()}:\n{x}" for t, x in planners)
-    shift.meetings_at("after_planning")
+    return design, art_notes, "\n\n".join(f"FROM {t.upper()}:\n{x}" for t, x in planners)
 
-    # ---- Build, with the archivist reporting bugs back to the programmer ----
-    code_output, bug_report = "", ""
-    if role_enabled("programmer"):
-        code_output = shift.step(
-            "programmer", "code_r0", f"{title_of('programmer')} writes the code",
-            description=("Before you write, read every file you will change in full, using your tools (page long files with "
-                         "start_line). Each FILE block must contain the complete updated file, and you must not change lines "
-                         "you did not read. Implement the refined brief in the Godot project. Work only on the chosen roadmap "
-                         "task. Follow the art notes and the meeting conclusions for your area where they apply. Follow the "
-                         "output format below exactly.\n\nOUTPUT FORMAT:\n{protocol}\n\nREFINED BRIEF:\n{design}"
-                         "\n\nART NOTES:\n{art_notes}\n\nOTHER PLANNING:\n{extra}"),
-            expected="File blocks, one changelog entry block and any roadmap status lines, in the required format.",
-            inputs={"protocol": PROTOCOL, "design": design, "art_notes": art_notes, "extra": extra_planning or "(none)"},
-            critical=True) or ""
-        performance, other_checks = "", ""
-        old_bugs = recent_memory("open_bugs.md", 6000) or "(no open bugs recorded)"
-        for round_no in range(settings["fix_rounds"] + 1):
-            tests = godot_round(shift, code_output, round_no) if settings["godot_when"] == "every_round" else ""
-            bugs = shift.step(
-                "bug_checker", f"bugs_r{round_no}", f"{title_of('bug_checker')} checks the code (round {round_no})",
-                description=("Read the programmer's output and each original file it changes, using your tools. Look for real "
-                             "bugs: broken references, wrong types, null access, missing signals, edits to hot files or art. "
-                             "Report only bugs you can point to. Use the Godot test results where there are any."
-                             "\n\nBRIEF:\n{brief}\n\nGODOT TESTS ON THE USER'S PC:\n{tests}\n\nPROGRAMMER OUTPUT:\n{code_output}"),
-                expected="A list of bugs, each with file, line and severity, or 'no bugs found'.",
-                inputs={"brief": brief, "code_output": code_output, "tests": tests or "(not run this round)"}) \
-                or (tests or "(the Bug Checker did not work this round)")
-            if round_no == 0:
-                performance = shift.step(
-                    "performance", "performance", f"{title_of('performance')} judges the cost",
-                    description=("Judge the cost of the programmer's output: per-frame work, allocations, node counts and scene "
-                                 "loads. Name only costs you can see in the code. Refer to docs/PERFORMANCE.md where it "
-                                 "applies.\n\nPROGRAMMER OUTPUT:\n{code_output}"),
-                    expected="Performance risks ranked by severity, or 'no risks found'.",
-                    inputs={"code_output": code_output}) or "(no performance check this run)"
-                checks = shift.custom_steps("checks", f"BRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}")
-                other_checks = "\n\n".join(f"FROM {t.upper()}:\n{x}" for t, x in checks) or "(none)"
-            bug_report = shift.step(
-                "archivist", f"bug_report_r{round_no}", f"{title_of('archivist')} reports the bugs to the Programmer (round {round_no})",
-                description=("Collect the findings into one bug report for the programmer. Include the bug checker's, the "
-                             "performance tester's and the other checks' real findings, every failing Godot test suite, and any "
-                             "old open bug that concerns the files this change touches. Leave out anything outside tonight's task. Start with exactly FIX "
-                             "NEEDED or NO FIX NEEDED on the first line, then a numbered list: file, line, what is wrong, what "
-                             "to do. If a Godot suite failed, it is FIX NEEDED.\n\nGODOT TESTS ON THE USER'S PC:\n{tests}"
-                             "\n\nBUG CHECKER:\n{bugs}\n\nPERFORMANCE TESTER:\n{performance}\n\nOTHER CHECKS:\n{other}"
-                             "\n\nOLD OPEN BUGS:\n{old_bugs}\n\nPROGRAMMER OUTPUT:\n{code_output}"),
-                expected="FIX NEEDED or NO FIX NEEDED, then a numbered bug list.",
-                inputs={"bugs": bugs, "performance": performance, "other": other_checks, "old_bugs": old_bugs,
-                        "code_output": code_output, "tests": tests or "(not run this round)"}) or bugs
-            if round_no == settings["fix_rounds"] or re.match(r"\s*NO FIX NEEDED", bug_report, re.I):
-                break
-            fixed = shift.step(
-                "programmer", f"code_r{round_no + 1}", f"{title_of('programmer')} fixes the reported bugs (round {round_no + 1})",
-                description=("The archivist reports these bugs in your output. Fix them. Read the files again with your tools "
-                             "where you need to. Your new output replaces your previous one completely: repeat every FILE "
-                             "block that belongs in the change, with the fixes applied, the changelog entry and the roadmap "
-                             "lines.\n\nOUTPUT FORMAT:\n{protocol}\n\nBUG REPORT:\n{bug_report}\n\nYOUR PREVIOUS OUTPUT:\n{code_output}"),
-                expected="The complete corrected output in the required format.",
-                inputs={"protocol": PROTOCOL, "bug_report": bug_report, "code_output": code_output})
-            if fixed:
-                code_output = fixed
-        if settings["godot_when"] == "final":   # in every_round mode the last code was already tested in its round
-            godot_round(shift, code_output, "final")
-        if bug_report:
-            MEMORY_DIR.mkdir(parents=True, exist_ok=True)
-            (MEMORY_DIR / "open_bugs.md").write_text(f"From run {run_dir.name}:\n{bug_report}", encoding="utf-8")
-    else:
-        log("programmer: switched off in the dashboard, so no code is written this run")
-    if code_output:
-        shift.meetings_at("after_build")
 
-    # ---- Review: the user's review members, then the boss ----
-    reviewers = shift.custom_steps("review", f"BRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output or '(no code)'}\n\nBUG REPORT:\n{bug_report}")
-    shift.meetings_at("before_review")
-    review = shift.step(
-        "reviewer", "review", f"{title_of('reviewer')} reviews everything",
-        description=("Use your tools to read each original file the programmer changed, and check the output against what is "
-                     "really there. Review everything the team produced against the brief, the roadmap task and AGENTS.md. "
-                     "Weigh the archivist's final bug report and the review reports. Find real defects and rule breaks: a "
-                     "missing changelog entry, unsigned work, claims that code was tested, edits to art or hot files. Start "
-                     "your answer with APPROVE or REVISE.\n\nBRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}"
-                     "\n\nFINAL BUG REPORT:\n{bug_report}\n\nGODOT TESTS ON THE USER'S PC (latest):\n{tests}\n\nREVIEW REPORTS:\n{reviews}"),
-        expected="A verdict line (APPROVE or REVISE) followed by severity-ranked issues.",
-        inputs={"brief": brief, "code_output": code_output or "(no code this run)", "bug_report": bug_report or "(no bug report)",
-                "tests": shift.tests or "(not run)",
-                "reviews": "\n\n".join(f"FROM {t.upper()}:\n{x}" for t, x in reviewers) or "(none)"}) \
-        or "(not reviewed: the Boss is switched off)"
-    notes = "\n\n".join(f"{title_of(r)} - {t}:\n{clip(x, 2500)}" for r, t, x in shift.history if r != "programmer")
-    archive = shift.step(
-        "archivist", "archive", f"{title_of('archivist')} records the run",
-        description=("Write a plain record of this run: the task, what each member decided, which provider each used, what "
-                     "the meetings concluded, the bugs found and fixed, the boss's verdict, and one lesson for next time. Do "
-                     "not repeat the code.\n\nMODELS USED:\n{models}\n\nNOTES FROM THE RUN:\n{notes}"),
-        expected="A short run record in plain English.",
-        inputs={"models": "\n".join(f"{k}: {v}" for k, v in PROVIDER_USED.items()), "notes": notes}) \
-        or f"Task: {brief.splitlines()[0]}\nVerdict: {review.splitlines()[0] if review else 'none'}"
-    (run_dir / "archive.md").write_text(archive, encoding="utf-8")
+def tests_clean(summary):
+    """True when local Godot tests are off or every suite passed."""
+    return not summary or "All suites passed." in summary
 
-    # ---- Publish, then the boss reports to the user ----
-    outcome, message = apply_and_publish(shift, brief, code_output, review, archive, current, today)
-    STATE.set(outcome=outcome, pr=message if "/pull/" in message else "")
-    log(message)
-    reporter = "reviewer" if role_enabled("reviewer") else lead
-    steps = "\n".join(f"- {s['title']}: {s['status']}" + (f" ({s['provider']})" if s.get("provider") else "")
-                      for s in STATE.data["steps"])
-    spend = f"${STATE.data['spent_usd']:.2f} and {STATE.data['spent_tokens']:,} tokens so far"
-    report = shift.step(
-        reporter, "boss_report", f"{title_of(reporter)} reports to you",
-        description=("You report to the user, who owns the studio. Write tonight's report in plain English, in detail, with "
-                     "these headings: 1. What was done tonight (who did what, with results and file names). 2. What is in "
-                     "progress or unfinished, and why. 3. What is next: the plan for the next night shift. 4. What you need "
-                     "from the user: decisions, approvals, answers (say plainly if nothing). 5. Problems and risks. 6. "
-                     "Spending. Use the meeting minutes and the review. Do not claim anything was run in Godot.\n\nTASK:\n{brief}"
-                     "\n\nEVERY STEP:\n{steps}\n\nREVIEW:\n{review}\n\nPUBLISHING:\n{publish}\n\nSPENDING:\n{spend}"
-                     "\n\nYOUR LAST REPORT:\n{last_report}"),
-        expected="A detailed report with the six headings.",
-        inputs={"brief": brief, "steps": steps, "review": clip(review, 4000), "publish": message, "spend": spend,
-                "last_report": clip(last_report, 3000)})
-    if report:
-        (run_dir / "boss_report.md").write_text(report, encoding="utf-8")
-        remember("boss_reports.md", f"## Run {run_dir.name}\n{report}")
-        STATE.set(report="boss_report.md")
-    else:
-        automatic_report(run_dir, "finished", "the boss could not write the report (switched off, over budget or failed)")
-    shift.meetings_at("end")
-    log(f"Run folder: {run_dir}")
-    print("\n########## SHIFT COMPLETE ##########")
+
+def fix_loop(shift, brief, code_output):
+    """Test -> check -> bug report -> fix, repeated up to the set number of fix rounds; stops early when clean.
+    Returns (final code_output, final bug_report). Sets shift.stuck when problems are left at the end."""
+    _, settings = team_now()
+    lean = settings["lean"]
+    performance, other_checks, bug_report, tests = "", "", "", ""
+    team = shift.team
+
+    def rounds_unused(round_no):   # the loop ended early: take the rounds it did not need off tonight's plan
+        left = settings["fix_rounds"] - round_no
+        per_round = sum(1 for k in ("programmer", "bug_checker", "archivist") if td._on(team, k))
+        if left > 0:
+            STATE.set(planned_steps=max(len(STATE.data["steps"]), STATE.data["planned_steps"] - left * per_round))
+
+    old_bugs = recent_memory("open_bugs.md", 3000 if lean["summary_memory"] else 6000) or "(no open bugs recorded)"
+    for round_no in range(settings["fix_rounds"] + 1):
+        tests = godot_round(shift, code_output, round_no) if settings["godot_when"] == "every_round" else ""
+        bugs = shift.step(
+            "bug_checker", f"bugs_r{round_no}", f"{title_of('bug_checker')} checks the code (round {round_no})",
+            description=("Read the programmer's output and each original file it changes, using your tools. Look for real "
+                         "bugs: broken references, wrong types, null access, missing signals, edits to hot files or art. "
+                         "Report only bugs you can point to. Use the Godot test results where there are any. If you find "
+                         "none, write exactly NO BUGS FOUND on the first line.\n\nBRIEF:\n{brief}\n\nGODOT TESTS ON THE "
+                         "USER'S PC:\n{tests}\n\nPROGRAMMER OUTPUT:\n{code_output}"),
+            expected="A numbered list of bugs, each with file, line and severity, or NO BUGS FOUND.", words=300,
+            inputs={"brief": brief, "code_output": code_output, "tests": tests or "(not run this round)"})
+        checker_worked = bugs is not None
+        bugs = bugs or (tests or "(the Bug Checker did not work this round)")
+        if round_no == 0:
+            performance = shift.step(
+                "performance", "performance", f"{title_of('performance')} judges the cost",
+                description=("Judge the cost of the programmer's output: per-frame work, allocations, node counts and scene "
+                             "loads. Name only costs you can see in the code. Refer to docs/PERFORMANCE.md where it "
+                             "applies. If you see none, write NO RISKS FOUND.\n\nPROGRAMMER OUTPUT:\n{code_output}"),
+                expected="Performance risks ranked by severity, or NO RISKS FOUND.", words=200,
+                inputs={"code_output": code_output}) or "(no performance check tonight)"
+            checks = shift.custom_steps("checks", f"BRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}")
+            other_checks = "\n\n".join(f"FROM {t.upper()}:\n{x}" for t, x in checks) or "(none)"
+        clean = checker_worked and re.match(r"\W*NO BUGS FOUND", bugs, re.I) and tests_clean(tests) \
+            and (round_no or not re.search(r"\b(high|critical)\b", performance, re.I))
+        if lean["skip_clean_report"] and clean:
+            shift.skip("archivist", f"bug_report_r{round_no}", f"{title_of('archivist')}'s bug report is skipped (round {round_no})",
+                       "everything is clean: the bug checker found nothing" +
+                       (" and every Godot suite passed" if tests else "") + ", so no report and no fix are needed")
+            bug_report = "NO FIX NEEDED (clean: the bug checker found nothing" + (", all Godot suites passed)" if tests else ")")
+            rounds_unused(round_no)
+            break
+        bug_report = shift.step(
+            "archivist", f"bug_report_r{round_no}", f"{title_of('archivist')} reports the bugs to the Programmer (round {round_no})",
+            description=("Collect the findings into one bug report for the programmer. Include the bug checker's, the "
+                         "performance tester's and the other checks' real findings, every failing Godot test suite, and any "
+                         "old open bug that concerns the files this change touches. Leave out anything outside tonight's "
+                         "task. Start with exactly FIX NEEDED or NO FIX NEEDED on the first line, then a numbered list: "
+                         "file, line, what is wrong, what to do. If a Godot suite failed, it is FIX NEEDED.\n\nGODOT TESTS "
+                         "ON THE USER'S PC:\n{tests}\n\nBUG CHECKER:\n{bugs}\n\nPERFORMANCE TESTER:\n{performance}"
+                         "\n\nOTHER CHECKS:\n{other}\n\nOLD OPEN BUGS:\n{old_bugs}\n\nPROGRAMMER OUTPUT:\n{code_output}"),
+            expected="FIX NEEDED or NO FIX NEEDED, then a numbered bug list.", words=350,
+            inputs={"bugs": bugs, "performance": performance, "other": other_checks, "old_bugs": old_bugs,
+                    "code_output": code_output, "tests": tests or "(not run this round)"}) or bugs
+        if re.match(r"\W*NO FIX NEEDED", bug_report, re.I) or round_no == settings["fix_rounds"]:
+            rounds_unused(round_no)
+            break
+        fixed = shift.step(
+            "programmer", f"code_r{round_no + 1}", f"{title_of('programmer')} fixes the reported bugs (round {round_no + 1})",
+            description=("The archivist reports these bugs in your output. Fix them. Read the files again with your tools "
+                         "where you need to. Your new output replaces your previous one completely: repeat every FILE "
+                         "block that belongs in the change, with the fixes applied, the changelog entry and the roadmap "
+                         "lines.\n\nOUTPUT FORMAT:\n{protocol}\n\nBUG REPORT:\n{bug_report}\n\nYOUR PREVIOUS OUTPUT:\n{code_output}"),
+            expected="The complete corrected output in the required format.",
+            inputs={"protocol": PROTOCOL, "bug_report": bug_report, "code_output": code_output})
+        if fixed:
+            code_output = fixed
+    if settings["godot_when"] == "final":   # in every_round mode the last code was already tested in its round
+        tests = godot_round(shift, code_output, "final")
+    problems_left = not re.match(r"\W*NO FIX NEEDED", bug_report or "", re.I)
+    if problems_left or not tests_clean(tests):
+        shift.stuck = True
+        shift.stuck_reason = ("Godot tests still fail after the fix loop" if not tests_clean(tests) else
+                              "the last bug report still says FIX NEEDED after every fix round")
+        log(f"stuck: {shift.stuck_reason}")
+    if bug_report:
+        MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+        (MEMORY_DIR / "open_bugs.md").write_text(f"From run {shift.run_dir.name}:\n{bug_report}", encoding="utf-8")
+    return code_output, bug_report
 
 
 def apply_and_publish(shift, brief, code_output, review, archive, current, today):

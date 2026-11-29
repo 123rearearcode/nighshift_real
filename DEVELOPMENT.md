@@ -121,7 +121,6 @@ Update this table whenever files change. The checker fails if a file is missing 
 | `tools/studio/studio_dashboard.py` | tool | Local dashboard (app window): live steps, team, roadmap progress, meeting relay, orders box, Team setup (hierarchy, meetings, fix rounds, providers, memory) and runs. Starts the studio as its own process. Standard library only |
 | `tools/studio/team_defaults.py` | tool | 0.59.12: the team's roles, defaults and saved setup (studio_config.json), shared by the studio and the dashboard |
 | `tools/studio/godot_tests.py` | tool | 0.59.18: runs CI's required Godot suites on the user's PC on a scratch copy with the studio's change applied; suite list and pass rule read from .github/workflows/tests.yml |
-| `tools/studio/studio_app.py` | tool | 0.59.5: Night Shift Studio window (Tkinter): starts the studio, shows each role's status and provider, the current task, progress, recent runs and the activity log. Reads the studio's log; does not change it |
 | `scripts/view/bench_case.gd` | view | 0.59.2 (D186): the repair bench before work: lift the PC onto the mat, click its screws out, lift the side panel / bottom cover off; saves `case_state` |
 | `scripts/ui/bench_manual.gd` | ui | 0.59.2 (D186): the thermal paste manual: a movable booklet, one page per step, follows the step you are on |
 | `tools/art_batch_f/day1.py` | tool | 0.59.2 (D186): day-1 art drafts (linoleum floor, stock room wall and rack, front-view PCs, side panels, laptop cover) and review mocks; `--runtime` writes the files only after approval |
