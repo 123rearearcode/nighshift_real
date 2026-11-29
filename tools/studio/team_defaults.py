@@ -153,12 +153,22 @@ DEFAULT_SETTINGS = {
     "answer_words": 120,      # longest meeting answer
     "relay_bullets": 10,      # most conclusions per member in the minutes
     "refresh_seconds": 2,     # how often the dashboard refreshes
+    "godot_path": "",         # Godot 4.7.2 on this PC (on Windows the *_console.exe); empty = no local tests
+    "godot_when": "every_round",  # every_round: after each build and fix round; final: once before the review; off
+    "godot_suites": "",       # comma-separated suite files or names to run; empty = all of CI's required suites
+    "godot_timeout": 600,     # seconds per suite before it counts as failed (CI uses 600)
+}
+GODOT_WHEN = {
+    "every_round": "After every build and fix round (failures go into the archivist's bug report)",
+    "final": "Once, on the final code, before the boss reviews",
+    "off": "Off",
 }
 
 LIMITS = {"report_reach": (1, 9), "fix_rounds": (0, 3), "memory_runs": (0, 50), "retries": (1, 5),
           "retry_delay": (0, 300), "handoff_chars": (2000, 200000), "answer_words": (30, 500),
-          "relay_bullets": (3, 30), "refresh_seconds": (1, 30), "reconvene": (0, 2)}
-NUMBER_SETTINGS = ("retries", "retry_delay", "handoff_chars", "answer_words", "relay_bullets", "refresh_seconds")
+          "relay_bullets": (3, 30), "refresh_seconds": (1, 30), "reconvene": (0, 2), "godot_timeout": (60, 1800)}
+NUMBER_SETTINGS = ("retries", "retry_delay", "handoff_chars", "answer_words", "relay_bullets", "refresh_seconds",
+                   "godot_timeout")
 
 
 def clean_model(value, provider):
@@ -264,27 +274,54 @@ def meeting_attendees(team, meeting):
     return [a for a in chosen if a in team and team[a]["enabled"] and a not in (meeting["host"], meeting["recorder"])]
 
 
+def _on(team, key):
+    return key in team and team[key]["enabled"]
+
+
 def meeting_calls(team, meeting):
-    if not meeting["enabled"]:
+    """AI calls one meeting makes at most, exactly as the studio runs it: the host's questions and the answers only if
+    the host is on; the minutes and every reconvene round only if the recorder (or the host, if there is none) is on."""
+    if not meeting["enabled"] or meeting["host"] not in team:
         return 0
-    if meeting["style"] == "check_in":
-        return 1
+    recorder = meeting["recorder"] if meeting["recorder"] in team else meeting["host"]
     attendees = len(meeting_attendees(team, meeting))
-    return 1 + attendees + 1 + meeting["reconvene"] * (attendees + 1)
+    if meeting["style"] == "check_in" or not attendees:
+        return 1 if _on(team, recorder) else 0
+    calls = (1 + attendees) if _on(team, meeting["host"]) else 0
+    if _on(team, recorder):
+        calls += 1 + meeting["reconvene"] * (attendees + 1)
+    return calls
 
 
 def custom_in(team, phase):
     return [k for k in order(team) if team[k]["custom"] and team[k]["phase"] == phase]
 
 
-def plan_count(team, settings):
-    """The most steps a night shift can take with this setup (fix rounds may end early). Shared by studio and dashboard."""
+def plan_breakdown(team, settings):
+    """The most AI calls a night shift can make with this setup, by part. Switched-off members, meetings they cannot
+    hold and steps that cannot happen are not counted. A member over its budget, a fix round that is not needed, or a
+    host who asks fewer questions make it fewer. Each call is one task for one member; reading files adds API requests."""
+    on = lambda k: _on(team, k)
     meet = lambda when: sum(meeting_calls(team, m) for m in settings["meetings"] if m["when"] == when)
-    count = 1 + meet("start") + (0 if settings["lead"] == "manager" else 1) + 4 + len(custom_in(team, "planning"))
-    count += meet("after_planning")
-    count += 4 + len(custom_in(team, "checks")) + 3 * settings["fix_rounds"] + meet("after_build")
-    count += len(custom_in(team, "review")) + meet("before_review") + 3 + meet("end")  # review, record, boss report
-    return count
+    lead = settings["lead"] if on(settings["lead"]) else next((k for k in ("reviewer", "manager") if on(k)), settings["lead"])
+    parts = {"task and plan": 1 + (1 if lead != "manager" and on("manager") else 0)}
+    parts["planning"] = sum(on(k) for k in ("visionary", "designer", "art_director", "art_polish")) + \
+        sum(on(k) for k in custom_in(team, "planning"))
+    parts["meetings"] = meet("start") + meet("after_planning") + meet("before_review") + meet("end")
+    build = checks = fixes = 0
+    if on("programmer"):
+        build = 1
+        checks = (on("bug_checker") + on("performance") + on("archivist") + sum(on(k) for k in custom_in(team, "checks")))
+        fixes = settings["fix_rounds"] * (1 + on("bug_checker") + on("archivist"))
+        parts["meetings"] += meet("after_build")
+    parts["build"], parts["checks"], parts["fix rounds"] = build, checks, fixes
+    parts["review and report"] = sum(on(k) for k in custom_in(team, "review")) + on("reviewer") + on("archivist") + 1
+    return parts
+
+
+def plan_count(team, settings):
+    """The most AI calls a night shift can make with this setup. Shared by the studio and the dashboard."""
+    return sum(plan_breakdown(team, settings).values())
 
 
 def _base_role(key):
@@ -406,6 +443,12 @@ def normalise(data):
         settings[name] = _clamp(saved.get(name, settings[name]), *LIMITS[name], settings[name])
     if "open_pr" in saved:
         settings["open_pr"] = bool(saved["open_pr"])
+    if isinstance(saved.get("godot_path"), str):
+        settings["godot_path"] = saved["godot_path"].strip().strip('"')[:400]
+    if saved.get("godot_when") in GODOT_WHEN:
+        settings["godot_when"] = saved["godot_when"]
+    if isinstance(saved.get("godot_suites"), str):
+        settings["godot_suites"] = saved["godot_suites"].strip()[:1000]
     settings["run_budget_usd"] = _money(saved.get("run_budget_usd", 0))
     settings["run_budget_tokens"] = _clamp(saved.get("run_budget_tokens", 0), 0, 1_000_000_000, 0)
     prices = saved.get("prices", {}) if isinstance(saved.get("prices"), dict) else {}

@@ -174,6 +174,99 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.18 - 2026-11-29 - Night Shift studio: Godot tests on the user's PC, exact AI-call count
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: 0.59.17 (PR #119, not yet merged; this PR includes it)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot 4.7.2.stable.official (Linux build) was run headless in the build sandbox through the new runner: two required
+suites passed with a harmless change applied (861 checks, 0 failures, 31 s); a deliberately broken script made the
+Laptops suite fail with its parse errors reported; a simulated night shift (stand-in AI) ran the Data schema suite after
+each build round and passed the results to the bug checker, the archivist and the review. The real checkout was untouched
+(the scratch copy is a separate git worktree). Not run on Windows or on the user's PC. Nobody played the game.
+
+### Added / Changed / Fixed / Removed
+- Added `tools/studio/godot_tests.py`: prepares a scratch copy of the project at its current commit (a git worktree that
+  keeps Godot's import cache; a plain copy if git cannot), applies the programmer's FILE blocks, imports, and runs CI's
+  required suites with CI's pass rule (summary line with 0 failures, no script or parse error, 600 s limit per suite).
+  The suite list is read from .github/workflows/tests.yml.
+- The studio runs them after every build and fix round (default) or once before the review, when a Godot path is set in
+  Team setup. Results go to the bug checker and the archivist (a failing suite means FIX NEEDED), the boss's review, the
+  PR body, and one fact line in the changelog entry's checks. A Godot run is a studio step, not an AI call.
+- The lead is told what the team can do: with local tests on, the studio runs the automated suites, but nobody can
+  playtest, look at the screen or approve art.
+- Team setup: a "Godot on this PC" section: the program path with a Check button (runs --version), when to run, which
+  suites, and the time limit per suite.
+- The AI-call count is exact for the setup: it counts only members that are switched on, meetings their host and
+  recorder can hold (no questions if the host is off, no minutes or reconvening if the recorder is off), the build only
+  if the programmer is on, and each fix round's programmer, bug checker and archivist. Team setup shows the count by part.
+  Simulated night shifts made exactly the counted calls in eight setups (fewer only when a fix round was not needed).
+- Live progress counts AI calls ("AI call 12 of up to 54"), not steps, so skipped, reused and Godot steps no longer
+  skew it; a continued night plans only what is left. Spending shows API requests too (a member reading files makes
+  several per call), per step and per night.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/godot_tests.py` | A | Local Godot suites on a scratch copy |
+| `tools/studio/nightshift_studio.py` | M | Godot rounds, API request counting, progress by AI calls, lead abilities |
+| `tools/studio/team_defaults.py` | M | Godot settings; exact AI-call count and its breakdown |
+| `tools/studio/studio_dashboard.py` | M | Godot section and check, call breakdown, AI-call progress, requests |
+| `DEVELOPMENT.md` | M | File map row for godot_tests.py |
+| `project.godot` | M | Version 0.59.18 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.18 |
+| `README.md` | M | Title shows v0.59.18 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Real Godot 4.7.2 headless in the sandbox: pass and fail cases above.
+- AI-call count against simulated night shifts: default 54/54, no fix rounds 51/51, visionary off 35/35, programmer off
+  26/26, archivist off 31/31, custom meeting 23/23, custom members 18/18, Godot on 16/16.
+- Headless Chrome: Godot Check finds the program and refuses a wrong path; the count follows switches, fix rounds and
+  meetings; settings save; no script errors.
+- Project checks and bug register: see CI.
+- Not done: live model calls, the Windows Godot build, the dashboard on Windows.
+
+
+## 0.59.17 - 2026-11-29 - Night Shift dashboard: final versions of each night
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.16 (after PRs #118, #112 and #114)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. The dashboard was served in the build sandbox against a simulated night pointed at a real PR (#118):
+the table showed the night, its PR as merged (read from GitHub's REST API with gh), version, files, verdict and spending,
+and the final code opened in the reader. No live model call was made.
+
+### Added / Changed / Fixed / Removed
+- The Reports tab is now "The boss" and starts with Final versions: one row per night with its task, its result (the pull
+  request and its live state on GitHub: draft, open, merged or closed; or why nothing was published), the version, the
+  files changed, the boss's verdict, the spending, and buttons for the final code and the report. A continued night says
+  which night it continued.
+- The studio records the version and files of a published change in the run state.
+- PR states are read with `gh api` (REST), cached for two minutes; the table is rebuilt at most every 20 seconds.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_dashboard.py` | M | Final versions table, PR state lookup |
+| `tools/studio/nightshift_studio.py` | M | Version and files of a published change kept in the run state |
+| `project.godot` | M | Version 0.59.17 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.17 |
+| `README.md` | M | Title shows v0.59.17 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Headless Chrome: Final versions row, PR state "merged" for #118, final code opened, no script errors.
+- Project checks and bug register: see CI.
+- Not done: live model calls, Godot run, the dashboard on Windows.
+
+
 ## 0.59.16 - 2026-11-29 - Night Shift studio: ask the boss, org chart, token counting fixed
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC

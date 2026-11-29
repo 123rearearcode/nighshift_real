@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import team_defaults as td  # noqa: E402  (shared with the studio)
+import godot_tests as gt     # noqa: E402  (checks the Godot path)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUNS_DIR = Path(os.getenv("STUDIO_RUNS_DIR", PROJECT_ROOT.parent / "studio_runs"))
@@ -194,6 +195,53 @@ def run_summary(run):
     }
 
 
+PR_CACHE = {}   # url -> (checked_at, state)
+
+
+def pr_state(url):
+    """open / merged / closed / draft, from GitHub through the gh tool (cached for two minutes), or '' if unknown."""
+    if not url:
+        return ""
+    cached = PR_CACHE.get(url)
+    if cached and time.time() - cached[0] < 120:
+        return cached[1]
+    state = ""
+    if shutil.which("gh"):
+        try:
+            kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            match = re.match(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)", url)
+            if match:
+                out = subprocess.run(["gh", "api", f"repos/{match.group(1)}/pulls/{match.group(2)}"], capture_output=True,
+                                     text=True, timeout=15, cwd=str(PROJECT_ROOT), **kwargs)
+                if out.returncode == 0:
+                    data = json.loads(out.stdout)
+                    state = ("merged" if data.get("merged") else "draft" if data.get("draft") and data.get("state") == "open"
+                             else str(data.get("state", "")))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            state = ""
+    PR_CACHE[url] = (time.time(), state)
+    return state
+
+
+def final_version(run):
+    """The end result of one night: the last code the programmer handed in, what was published, and the verdict."""
+    state = read_json(run / "run_state.json") or {}
+    steps = state.get("steps", [])
+    code = [s for s in steps if str(s.get("kind", "")).startswith("code_r") and s.get("status") in ("done", "reused") and s.get("file")]
+    final_code = code[-1]["file"] if code else ""
+    files = state.get("files") or (re.findall(r"(?m)^FILE: (.+?)\s*$", read_text(run / final_code)) if final_code else [])
+    review = [s for s in steps if s.get("kind") == "review" and s.get("file")]
+    verdict_text = read_text(run / review[-1]["file"])[:80].upper() if review else ""
+    verdict = "APPROVE" if "APPROVE" in verdict_text else ("REVISE" if "REVISE" in verdict_text else "")
+    pr = state.get("pr", "")
+    return {
+        "run": run.name, "status": run_status(state) if state else "old", "task": state.get("task", ""),
+        "outcome": state.get("outcome", ""), "pr": pr, "pr_state": pr_state(pr), "version": state.get("version", ""),
+        "files": files[:30], "final_code": final_code, "verdict": verdict, "spent": state.get("spent_usd", 0.0),
+        "report": (run / "boss_report.md").exists(), "resumed_from": state.get("resumed_from", ""),
+    }
+
+
 def build_state():
     runs = all_runs()
     run = runs[0] if runs else None
@@ -248,8 +296,10 @@ def build_state():
         "task": (state or {}).get("task", ""),
         "planned": (state or {}).get("planned_steps", 0),
         "steps": [{k: s.get(k) for k in ("n", "role", "title", "status", "provider", "file", "started", "ended",
-                                         "tokens_in", "tokens_out", "cost", "prompt", "estimated")} for s in steps],
+                                         "tokens_in", "tokens_out", "cost", "prompt", "estimated", "ai", "detail",
+                                         "requests")} for s in steps],
         "spent_usd": (state or {}).get("spent_usd", 0.0), "spent_tokens": (state or {}).get("spent_tokens", 0),
+        "spent_requests": (state or {}).get("spent_requests", 0),
         "budget_usd": (state or {}).get("budget_usd", 0.0), "budget_tokens": (state or {}).get("budget_tokens", 0),
         "unpriced": (state or {}).get("unpriced_models", []),
         "current": current,
@@ -266,12 +316,24 @@ def build_state():
         "next_budget": {"usd": settings["run_budget_usd"], "tokens": settings["run_budget_tokens"]},
         "report": latest_report(runs),
         "chat": read_chat(),
+        "finals": [final_version(r) for r in runs[:15]] if want_finals() else None,
         "chat_pending": chat_pending(),
         "chat_error": chat_error(),
         "resumable": resumable(run, state, status),
         "outcome": (state or {}).get("outcome", ""),
         "resumed_from": (state or {}).get("resumed_from", ""),
     }
+
+
+FINALS = {"at": 0.0}
+
+
+def want_finals():
+    """The final-versions table asks GitHub about each PR, so build it at most every 20 seconds."""
+    if time.time() - FINALS["at"] < 20:
+        return False
+    FINALS["at"] = time.time()
+    return True
 
 
 def chat_error():
@@ -453,7 +515,8 @@ def config_payload():
         "team": team, "settings": settings, "order": td.order(team), "builtin": td.ROLE_ORDER, "limits": td.LIMITS,
         "prompts": td.ROLE_PROMPTS, "providers": td.PROVIDERS, "labels": td.PROVIDER_LABELS,
         "phases": td.PHASES, "when": td.MEETING_WHEN, "styles": td.MEETING_STYLES, "max_custom": td.MAX_CUSTOM,
-        "max_meetings": td.MAX_MEETINGS, "plan": td.plan_count(team, settings),
+        "max_meetings": td.MAX_MEETINGS, "plan": td.plan_count(team, settings), "godot_when": td.GODOT_WHEN,
+        "suites": [f"{f}|{n}" for f, n in gt.list_suites(PROJECT_ROOT)],
         # what each member actually uses now, and what a blank box would mean
         "models": {k: {p: td.resolve_model(team, settings, k, p, env) for p in td.PROVIDERS} for k in team},
         "member_defaults": {k: {p: td.resolve_model(blank, settings, k, p, env) for p in td.PROVIDERS} for k in team},
@@ -597,8 +660,15 @@ class Handler(BaseHTTPRequestHandler):
                                "config": config_payload()})
         if path == "/api/plan":
             team, settings = td.normalise(body)
-            return self._json({"steps": td.plan_count(team, settings),
+            return self._json({"steps": td.plan_count(team, settings), "parts": td.plan_breakdown(team, settings),
                                "meetings": [td.meeting_calls(team, m) for m in settings["meetings"]]})
+        if path == "/api/godot/check":
+            try:
+                version = gt.godot_version(str(body.get("path", "")).strip().strip('"'))
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json({"message": f"Found Godot {version}. " + ("" if version.startswith("4.7.2") else
+                               "The project uses 4.7.2; another version may give different results.")})
         if path == "/api/config/reset":
             team, settings = td.normalise({})
             td.save_config(CONFIG_PATH, team, settings)
@@ -766,7 +836,7 @@ PAGE = r"""<!DOCTYPE html>
   <button data-tab="live" class="on">Live</button>
   <button data-tab="setup">Team setup</button>
   <button data-tab="runs">Runs</button>
-  <button data-tab="reports">Reports</button>
+  <button data-tab="reports">The boss</button>
 </nav>
 <div id="banner" class="banner"></div>
 
@@ -867,6 +937,17 @@ PAGE = r"""<!DOCTYPE html>
       <div class="field"><label for="retries">Tries per provider</label><select id="retries"></select>
         <div class="hint">How often a member retries a failing provider before the next one in its order takes over.</div></div>
       <div class="field"><label for="delay">Wait between tries (seconds)</label><input type="number" id="delay" min="0" max="300" style="width:90px"></div>
+      <h2 style="margin-top:18px">Godot on this PC</h2>
+      <div class="muted" style="margin-bottom:8px">The studio runs the project's automated Godot test suites (the same ones GitHub runs) on a
+        separate copy of the project with the programmer's change applied. Nobody plays the game: playtests stay with you.</div>
+      <div class="field"><label for="godotPath">Godot 4.7.2 program</label>
+        <div class="row" style="flex-wrap:nowrap"><input type="text" id="godotPath" class="wide" placeholder="for example C:\Godot\Godot_v4.7.2-stable_win64_console.exe">
+        <button id="godotCheck">Check</button></div>
+        <div class="hint" id="godotNote">On Windows use the file ending in _console.exe, so the studio can read the test results. Empty = no local tests.</div></div>
+      <div class="field"><label for="godotWhen">When to run the tests</label><select id="godotWhen"></select></div>
+      <div class="field"><label for="godotSuites">Which suites</label><input type="text" id="godotSuites" class="wide" placeholder="all required suites">
+        <div class="hint" id="godotSuitesHint"></div></div>
+      <div class="field"><label for="godotTimeout">Time limit per suite (seconds)</label><input type="number" id="godotTimeout" min="60" max="1800" style="width:90px"></div>
       <h2 style="margin-top:18px">API keys</h2>
       <div class="muted" style="margin-bottom:8px">Saved in the .env file in your studio folder. A key is never shown again here, only whether it is set.</div>
       <table><tbody id="keys"></tbody></table>
@@ -920,6 +1001,11 @@ PAGE = r"""<!DOCTYPE html>
 </div>
 
 <div id="tab-reports" class="tab">
+  <section style="margin-bottom:14px">
+    <h2>Final versions <span class="muted" style="text-transform:none;letter-spacing:0">· what each night of work delivered</span></h2>
+    <table><thead><tr><th>Night</th><th>Task</th><th>Result</th><th>Version</th><th>Files changed</th><th>Boss verdict</th><th>Spent</th><th></th></tr></thead>
+    <tbody id="finals"><tr><td class="muted" colspan="8">Loading...</td></tr></tbody></table>
+  </section>
   <section>
     <h2>Every report from the boss</h2>
     <table><thead><tr><th>Run</th><th>State</th><th>Task</th><th>Spent</th><th></th></tr></thead><tbody id="reports"></tbody></table>
@@ -1020,7 +1106,8 @@ function stepRow(s, run) {
   const mid = el("div");
   mid.append(el("div", "", s.title));
   const approx = s.estimated ? "~" : "";
-  const money = (s.tokens_in || s.tokens_out) ? (approx + (s.tokens_in + s.tokens_out).toLocaleString() + " tokens" + (s.cost != null ? " · " + approx + "$" + s.cost.toFixed(4) : "")) : "";
+  const money = (s.tokens_in || s.tokens_out) ? (approx + (s.tokens_in + s.tokens_out).toLocaleString() + " tokens" + (s.cost != null ? " · " + approx + "$" + s.cost.toFixed(4) : "") +
+    (s.requests ? " · " + s.requests + (s.requests === 1 ? " request" : " requests") : "")) : (s.detail && s.status === "running" ? s.detail : "");
   const meta = [s.status, s.provider || "", s.started ? clock(s.started) : "", s.started ? dur(s.started, s.ended) : "", money].filter(Boolean).join(" · ");
   mid.append(el("div", "meta", meta));
   li.append(el("span", "n", s.n), el("span", "dot " + s.status), mid);
@@ -1054,23 +1141,31 @@ function render() {
   $("killBtn").disabled = !(live || S.status === "lost");
 
   // now
-  const done = S.steps.filter((s) => s.status !== "running").length;
+  const aiSteps = S.steps.filter((s) => s.ai !== false && !["skipped", "reused"].includes(s.status));
+  const done = aiSteps.filter((s) => s.status !== "running").length;
+  const reused = S.steps.filter((s) => s.status === "reused").length;
   $("nowRun").textContent = S.run ? "Run " + S.run + " · " + (STATUS_WORDS[S.status] || S.status) + (S.message ? " · " + S.message : "") : "No night shift has run yet. Press Start.";
   $("nowTask").textContent = S.task || (live ? "The boss is choosing tonight's task..." : "");
   $("nowBar").style.width = (S.planned ? Math.min(100, Math.round(100 * done / S.planned)) : 0) + "%";
+  const extra = reused ? " " + reused + " steps reused from the night it continues." : "";
   if (S.current) {
     const who = S.roles.find((r) => r.key === S.current.role);
-    $("nowStep").textContent = "Step " + S.current.n + " of up to " + S.planned + ": " + S.current.title + " · " + dur(S.current.started) +
-      (who && who.status === "TROUBLE" ? " · a provider failed, trying the next one" : "") + ". Everyone else waits for this step: the team works one step at a time.";
+    if (S.current.ai === false) {
+      $("nowStep").textContent = S.current.title + (S.current.detail ? ": " + S.current.detail : "") + " · " + dur(S.current.started) +
+        ". The team waits for the test results." + extra;
+    } else {
+      $("nowStep").textContent = "AI call " + (done + 1) + " of up to " + S.planned + ": " + S.current.title + " · " + dur(S.current.started) +
+        (who && who.status === "TROUBLE" ? " · a provider failed, trying the next one" : "") + ". Everyone else waits for this step: the team works one step at a time." + extra;
+    }
   } else {
-    $("nowStep").textContent = S.planned ? done + " of up to " + S.planned + " steps done." : "";
+    $("nowStep").textContent = S.planned || done ? done + " AI calls made, of up to " + S.planned + " planned." + extra : "";
   }
-
   // money
   const cap = [];
   if (S.budget_usd) cap.push("of $" + S.budget_usd.toFixed(2));
   if (S.budget_tokens) cap.push("token limit " + S.budget_tokens.toLocaleString());
-  $("nowMoney").textContent = S.run ? "Spent so far: $" + (S.spent_usd || 0).toFixed(2) + " · " + (S.spent_tokens || 0).toLocaleString() + " tokens" +
+  $("nowMoney").textContent = S.run ? "Spent so far: $" + (S.spent_usd || 0).toFixed(2) + " · " + (S.spent_tokens || 0).toLocaleString() + " tokens · " +
+    (S.spent_requests || 0).toLocaleString() + " API requests" +
     (cap.length ? " (" + cap.join(", ") + ")" : " (no budget set)") + (S.unpriced.length ? " · no price for " + S.unpriced.join(", ") : "") : "";
 
   // macro
@@ -1145,6 +1240,33 @@ function render() {
     $("report").className = "report" + (S.report ? "" : " muted");
     $("reportRun").textContent = S.report ? "· run " + S.report.run : "";
   }
+  // (progress by AI calls is computed in the "now" block)
+  // final versions (refreshed by the server at most every 20 seconds)
+  if (S.finals && changed("finals", S.finals)) {
+    const body = $("finals"); body.replaceChildren();
+    const OUT = {published: "Pull request opened", nothing: "No code changes", off: "Kept in the run folder (publishing off)",
+                 not_applied: "Not applied", failed: "Publishing failed", "": "Did not finish"};
+    for (const f of S.finals) {
+      const tr = el("tr");
+      const res = el("td");
+      if (f.pr) {
+        const a = el("a", "", "PR " + f.pr.split("/").pop()); a.href = f.pr; a.target = "_blank"; a.rel = "noopener"; res.append(a);
+        if (f.pr_state) res.append(" ", el("span", "pill " + ({merged: "DONE", open: "WORKING", draft: "WAITING", closed: "OFF"}[f.pr_state] || "IDLE"), f.pr_state));
+      } else {
+        res.append(el("span", "", OUT[f.outcome] || f.outcome));
+        if (f.status !== "finished" && f.status !== "old") res.append(" ", el("span", "pill " + f.status, STATUS_WORDS[f.status] || f.status));
+      }
+      if (f.resumed_from) res.append(el("div", "muted", "continued from " + f.resumed_from));
+      const files = el("td", "muted"); files.textContent = f.files.length ? f.files.slice(0, 4).join(", ") + (f.files.length > 4 ? " +" + (f.files.length - 4) : "") : "none";
+      const acts = el("td");
+      if (f.final_code) { const b = el("button", "link", "Final code"); b.onclick = () => showFile(f.run, f.final_code, "Final code, night " + f.run); acts.append(b); }
+      if (f.report) { const b = el("button", "link", "Report"); b.onclick = () => showFile(f.run, "boss_report.md", "Report for night " + f.run); acts.append(b); }
+      tr.append(el("td", "", f.run), el("td", "", f.task || ""), res, el("td", "", f.version || ""), files,
+                el("td", "", f.verdict || "not reviewed"), el("td", "money", f.spent ? "$" + f.spent.toFixed(2) : ""), acts);
+      body.append(tr);
+    }
+    if (!S.finals.length) body.append(el("tr", "", "No night shifts yet."));
+  }
   // reports tab
   if (changed("reports", S.runs.map((r) => [r.name, r.has_report, r.status]))) {
     const body = $("reports"); body.replaceChildren();
@@ -1207,6 +1329,9 @@ function drawSetup() {
   options($("retries"), [1, 2, 3, 4, 5].map((n) => [String(n), String(n)]), String(s.retries));
   $("delay").value = s.retry_delay; $("openPr").value = s.open_pr ? "1" : "0"; $("handoff").value = s.handoff_chars;
   $("words").value = s.answer_words; $("bullets").value = s.relay_bullets; $("refresh").value = s.refresh_seconds;
+  $("godotPath").value = s.godot_path || ""; options($("godotWhen"), Object.entries(CFG.godot_when), s.godot_when);
+  $("godotSuites").value = s.godot_suites || ""; $("godotTimeout").value = s.godot_timeout;
+  $("godotSuitesHint").textContent = "Empty = all " + CFG.suites.length + " required suites. Or a comma list, e.g. test_laptops, Day 1. Each round of all suites takes several minutes.";
   drawMeetings();
   // members
   const body = $("members"); body.replaceChildren();
@@ -1318,6 +1443,8 @@ function collect() {
           retries: Number($("retries").value), retry_delay: Number($("delay").value), open_pr: $("openPr").value === "1",
           handoff_chars: Number($("handoff").value), answer_words: Number($("words").value), relay_bullets: Number($("bullets").value),
           refresh_seconds: Number($("refresh").value),
+          godot_path: $("godotPath").value.trim(), godot_when: $("godotWhen").value, godot_suites: $("godotSuites").value.trim(),
+          godot_timeout: Number($("godotTimeout").value),
           run_budget_usd: CFG.settings.run_budget_usd, run_budget_tokens: CFG.settings.run_budget_tokens,
           prices: Object.fromEntries([...document.querySelectorAll("#prices tr")].map((tr) =>
             [tr.dataset.model, [Number(tr.querySelector(".pin").value || 0), Number(tr.querySelector(".pout").value || 0)]]))}};
@@ -1332,9 +1459,11 @@ function preview() {
     try {
       const d = await api("/api/plan", c);
       CFG.plan = d.steps;
-      $("cost").replaceChildren(el("div", "", "Up to " + d.steps + " AI calls per night shift (switched-off members are skipped)."),
-        el("div", "muted", "Meetings: " + d.meetings.reduce((a, b) => a + b, 0) + " calls. Each fix round: 3 calls."));
-      document.querySelectorAll("#meetings .meet").forEach((card, i) => { const n = card.querySelector(".m-calls"); if (n) n.textContent = (d.meetings[i] || 0) + " calls"; });
+      const parts = Object.entries(d.parts).filter(([, n]) => n).map(([k, n]) => k + " " + n).join(" · ");
+      $("cost").replaceChildren(el("div", "", "Up to " + d.steps + " AI calls per night shift."), el("div", "muted", parts),
+        el("div", "muted", "Switched-off members, meetings they cannot hold and steps that cannot happen are not counted. A fix round " +
+          "that is not needed, or a member over its budget, makes it fewer. Each call is at least one API request; a member reading files makes more. Godot tests are not AI calls."));
+      document.querySelectorAll("#meetings .meet").forEach((card, i) => { const n = card.querySelector(".m-calls"); if (n) n.textContent = (d.meetings[i] || 0) + ((d.meetings[i] || 0) === 1 ? " call" : " calls"); });
     } catch (e) {}
   }, 250);
 }
@@ -1524,6 +1653,11 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawe
 $("ordersBtn").onclick = async () => { const d = await act("/api/orders", {text: $("orders").value}); if (d) $("ordersNote").textContent = d.message; };
 $("saveSetup").onclick = saveSetup; $("resetSetup").onclick = resetSetup;
 $("addMember").onclick = addMember;
+$("godotCheck").onclick = async () => {
+  $("godotNote").textContent = "Checking...";
+  try { const d = await api("/api/godot/check", {path: $("godotPath").value}); $("godotNote").textContent = d.message + " Press Save team setup to keep it."; }
+  catch (e) { $("godotNote").textContent = e.message; }
+};
 async function sendChat() {
   const text = $("chatText").value.trim();
   if (!text) return;

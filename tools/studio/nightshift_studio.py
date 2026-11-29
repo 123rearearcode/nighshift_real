@@ -55,6 +55,7 @@ NON_RETRYABLE_MARKERS = ("404", "401", "NOT_FOUND", "UNAUTHENTICATED", "PERMISSI
 # ---------------------------------------------------------------------------
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import team_defaults as td  # noqa: E402  (shared with the dashboard)
+import godot_tests as gt     # noqa: E402  (runs the project's Godot suites on this PC)
 
 STUDIO_DIR = RUNS_DIR.parent                          # holds .env, studio_runs and the dashboard files
 CONFIG_PATH = STUDIO_DIR / "studio_config.json"
@@ -240,7 +241,7 @@ class RunState:
             "started": time.time(), "alive_at": time.time(), "message": "",
             "planned_steps": planned, "steps": [], "relay": "", "notes": {},
             "task": "", "team": team, "settings": settings,
-            "spent_usd": 0.0, "spent_tokens": 0, "spent_by_role": {}, "unpriced_models": [],
+            "spent_usd": 0.0, "spent_tokens": 0, "spent_requests": 0, "spent_by_role": {}, "unpriced_models": [],
             "budget_usd": settings["run_budget_usd"], "budget_tokens": settings["run_budget_tokens"],
         }
         self.write()
@@ -268,8 +269,10 @@ class RunState:
     def finish_step(self, step, status, provider="", file="", usage=None):
         step.update(status=status, provider=provider, file=file, ended=time.time())
         if usage:
-            step.update(tokens_in=usage["in"], tokens_out=usage["out"], cost=usage["cost"], estimated=usage.get("estimated", False))
+            step.update(tokens_in=usage["in"], tokens_out=usage["out"], cost=usage["cost"], estimated=usage.get("estimated", False),
+                        requests=usage.get("requests", 0))
             self.data["spent_tokens"] += usage["in"] + usage["out"]
+            self.data["spent_requests"] += usage.get("requests", 0)
             self.data["spent_usd"] = round(self.data["spent_usd"] + (usage["cost"] or 0.0), 6)
             mine = self.data["spent_by_role"].setdefault(step["role"], {"usd": 0.0, "tokens": 0})
             mine["tokens"] += usage["in"] + usage["out"]
@@ -348,16 +351,17 @@ def llm_totals(llm):
     except Exception:
         return None
     return (int(getattr(summary, "prompt_tokens", 0) or 0), int(getattr(summary, "completion_tokens", 0) or 0),
-            int(getattr(summary, "total_tokens", 0) or 0))
+            int(getattr(summary, "total_tokens", 0) or 0), int(getattr(summary, "successful_requests", 0) or 0))
 
 
 def usage_between(before, after, result, settings, model, prompt_chars, answer_chars):
     """Tokens and dollars of one step. CrewAI's totals grow across steps that share a connection, so the step's
     share is the difference before and after it. If nothing was reported, estimate from the text (about 4
     characters per token) and say so."""
-    tokens_in = tokens_out = 0
+    tokens_in = tokens_out = requests = 0
     if before is not None and after is not None:
         tokens_in, tokens_out = after[0] - before[0], after[1] - before[1]
+        requests = max(0, after[3] - before[3])
         if not tokens_in and not tokens_out and after[2] > before[2]:
             tokens_in = after[2] - before[2]
     if not tokens_in and not tokens_out and result is not None:
@@ -367,8 +371,10 @@ def usage_between(before, after, result, settings, model, prompt_chars, answer_c
     estimated = False
     if not tokens_in and not tokens_out and (prompt_chars or answer_chars):
         tokens_in, tokens_out, estimated = prompt_chars // 4, answer_chars // 4, True
+    if not requests and (tokens_in or tokens_out) and result is not None:
+        requests = 1
     return {"in": max(0, tokens_in), "out": max(0, tokens_out), "model": model, "estimated": estimated,
-            "cost": td.cost_of(settings, model, max(0, tokens_in), max(0, tokens_out))}
+            "requests": requests, "cost": td.cost_of(settings, model, max(0, tokens_in), max(0, tokens_out))}
 
 
 def add_usage(total, extra):
@@ -377,6 +383,7 @@ def add_usage(total, extra):
     if not total:
         return dict(extra)
     total = dict(total, **{"in": total["in"] + extra["in"], "out": total["out"] + extra["out"],
+                           "requests": total.get("requests", 0) + extra.get("requests", 0),
                            "estimated": total["estimated"] or extra["estimated"]})
     if total.get("cost") is not None and extra.get("cost") is not None:
         total["cost"] = total["cost"] + extra["cost"]
@@ -746,6 +753,7 @@ class Shift:
         self.history = []     # (role, step title, text), in order
         self.minutes, self.notes = "", {}
         self.meetings_held, self.mark = 0, 0
+        self.tests = ""   # the latest Godot results from this PC
 
     def team_notes(self, role):
         reach = self.settings["report_reach"]
@@ -957,6 +965,46 @@ class Shift:
         return out
 
 
+def godot_round(shift, code_output, round_no):
+    """Run the project's Godot suites on this PC with the change applied (a studio step, not an AI call).
+    Returns a plain summary, or "" when local tests are off."""
+    _, settings = team_now()
+    if not settings["godot_path"] or settings["godot_when"] == "off":
+        return ""
+    blocks = FILE_RE.findall(code_output or "")
+    if not blocks:
+        return ""
+    check_stop()
+    record = STATE.add_step("godot", f"godot_r{round_no}", f"Godot runs the tests on your PC (round {round_no})")
+    record["ai"] = False
+
+    def progress(text):
+        record["detail"] = text
+        STATE.write()
+        log(f"godot: {text}")
+
+    try:
+        result = gt.run_suites(settings["godot_path"], PROJECT_ROOT, STUDIO_DIR / "godot_scratch", blocks, safe_target,
+                               shift.run_dir / f"godot_r{round_no}",
+                               only=[x for x in settings["godot_suites"].split(",") if x.strip()] or None,
+                               timeout=settings["godot_timeout"], stop_check=check_stop, progress=progress)
+        summary = gt.summarize(result)
+        status = "done"
+        log(f"godot: {result['passed']} of {len(result['results'])} suites passed, {result['failures']} failures")
+    except StopRequested:
+        STATE.finish_step(record, "stopped")
+        raise
+    except Exception as exc:
+        summary = f"The studio could not run Godot on this PC: {str(exc)[:500]}"
+        status = "failed"
+        log(f"godot: {summary}")
+    name = f"{record['n']:02d}_godot_r{round_no}.md"
+    (shift.run_dir / name).write_text(summary, encoding="utf-8")
+    STATE.finish_step(record, status, "Godot (this PC)", name)
+    shift.tests = summary
+    return summary
+
+
 def automatic_report(run_dir, status, message):
     """A report written by the studio itself (no AI call) when a night shift ends early."""
     steps = STATE.data["steps"]
@@ -994,7 +1042,7 @@ def main():
         pass
     team, settings = team_now()
     carry = load_carry(RESUME_FROM)
-    STATE = RunState(run_dir, team, settings, td.plan_count(team, settings))
+    STATE = RunState(run_dir, team, settings, max(0, td.plan_count(team, settings) - len(carry)))
     STATE.set(resumed_from=RESUME_FROM if carry else "", outcome="", pr="", report="")
     if carry:
         log(f"Continuing run {RESUME_FROM}: {len(carry)} finished steps will be reused at no cost.")
@@ -1038,14 +1086,18 @@ def night_shift(run_dir, team, settings, carry):
                      "files you read. Choose the single task marked 'next' in docs/roadmap.json that best fits. Write a "
                      "three-point technical brief whose first line names the task id. Do not choose work reserved for "
                      "another agent. Do not build anything in docs/DESIGN_PROPOSALS.md unless the directive asks for it. "
-                     "The team can only read and edit files: it cannot run Godot, playtest, take screenshots or approve "
-                     "art. Choose a task, or the part of a task, that can be finished by editing files; leave anything "
-                     "that needs a human playtest or a Godot run to the user and say so in your brief. Follow what the "
-                     "user told you in the chat."
+                     "{abilities} Choose a task, or the part of a task, that the team can finish; leave anything that "
+                     "needs a human playtest, a look at the screen or an art approval to the user and say so in your "
+                     "brief. Follow what the user told you in the chat."
                      "\n\nDIRECTIVE:\n{directive}\n\nYOUR LAST REPORT TO THE USER:\n{last_report}"
                      "\n\nRECENT CHAT WITH THE USER:\n{chat}"),
         expected="A three-point technical brief whose first line names one roadmap task id.",
-        inputs={"directive": directive, "last_report": last_report, "chat": recent_chat(12, 5000)}, critical=True)
+        inputs={"directive": directive, "last_report": last_report, "chat": recent_chat(12, 5000),
+                "abilities": ("The team reads and edits files, and the studio runs the project's automated Godot 4.7.2 "
+                              "test suites on the user's PC after each build; nobody can playtest, look at the screen or "
+                              "approve art." if settings["godot_path"] and settings["godot_when"] != "off" else
+                              "The team can only read and edit files: it cannot run Godot, playtest, look at the screen "
+                              "or approve art.")}, critical=True)
     if not brief:
         raise RuntimeError("Nobody could pick the task: the lead is switched off.")
     STATE.set(task=brief.strip().splitlines()[0][:200])
@@ -1114,13 +1166,16 @@ def night_shift(run_dir, team, settings, carry):
         performance, other_checks = "", ""
         old_bugs = recent_memory("open_bugs.md", 6000) or "(no open bugs recorded)"
         for round_no in range(settings["fix_rounds"] + 1):
+            tests = godot_round(shift, code_output, round_no) if settings["godot_when"] == "every_round" else ""
             bugs = shift.step(
                 "bug_checker", f"bugs_r{round_no}", f"{title_of('bug_checker')} checks the code (round {round_no})",
                 description=("Read the programmer's output and each original file it changes, using your tools. Look for real "
                              "bugs: broken references, wrong types, null access, missing signals, edits to hot files or art. "
-                             "Report only bugs you can point to.\n\nBRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}"),
+                             "Report only bugs you can point to. Use the Godot test results where there are any."
+                             "\n\nBRIEF:\n{brief}\n\nGODOT TESTS ON THE USER'S PC:\n{tests}\n\nPROGRAMMER OUTPUT:\n{code_output}"),
                 expected="A list of bugs, each with file, line and severity, or 'no bugs found'.",
-                inputs={"brief": brief, "code_output": code_output}) or "(the Bug Checker did not work this round)"
+                inputs={"brief": brief, "code_output": code_output, "tests": tests or "(not run this round)"}) \
+                or (tests or "(the Bug Checker did not work this round)")
             if round_no == 0:
                 performance = shift.step(
                     "performance", "performance", f"{title_of('performance')} judges the cost",
@@ -1134,14 +1189,15 @@ def night_shift(run_dir, team, settings, carry):
             bug_report = shift.step(
                 "archivist", f"bug_report_r{round_no}", f"{title_of('archivist')} reports the bugs to the Programmer (round {round_no})",
                 description=("Collect the findings into one bug report for the programmer. Include the bug checker's, the "
-                             "performance tester's and the other checks' real findings, and any old open bug that concerns the "
-                             "files this change touches. Leave out anything outside tonight's task. Start with exactly FIX "
+                             "performance tester's and the other checks' real findings, every failing Godot test suite, and any "
+                             "old open bug that concerns the files this change touches. Leave out anything outside tonight's task. Start with exactly FIX "
                              "NEEDED or NO FIX NEEDED on the first line, then a numbered list: file, line, what is wrong, what "
-                             "to do.\n\nBUG CHECKER:\n{bugs}\n\nPERFORMANCE TESTER:\n{performance}\n\nOTHER CHECKS:\n{other}"
+                             "to do. If a Godot suite failed, it is FIX NEEDED.\n\nGODOT TESTS ON THE USER'S PC:\n{tests}"
+                             "\n\nBUG CHECKER:\n{bugs}\n\nPERFORMANCE TESTER:\n{performance}\n\nOTHER CHECKS:\n{other}"
                              "\n\nOLD OPEN BUGS:\n{old_bugs}\n\nPROGRAMMER OUTPUT:\n{code_output}"),
                 expected="FIX NEEDED or NO FIX NEEDED, then a numbered bug list.",
                 inputs={"bugs": bugs, "performance": performance, "other": other_checks, "old_bugs": old_bugs,
-                        "code_output": code_output}) or bugs
+                        "code_output": code_output, "tests": tests or "(not run this round)"}) or bugs
             if round_no == settings["fix_rounds"] or re.match(r"\s*NO FIX NEEDED", bug_report, re.I):
                 break
             fixed = shift.step(
@@ -1154,6 +1210,8 @@ def night_shift(run_dir, team, settings, carry):
                 inputs={"protocol": PROTOCOL, "bug_report": bug_report, "code_output": code_output})
             if fixed:
                 code_output = fixed
+        if settings["godot_when"] == "final":   # in every_round mode the last code was already tested in its round
+            godot_round(shift, code_output, "final")
         if bug_report:
             MEMORY_DIR.mkdir(parents=True, exist_ok=True)
             (MEMORY_DIR / "open_bugs.md").write_text(f"From run {run_dir.name}:\n{bug_report}", encoding="utf-8")
@@ -1172,9 +1230,10 @@ def night_shift(run_dir, team, settings, carry):
                      "Weigh the archivist's final bug report and the review reports. Find real defects and rule breaks: a "
                      "missing changelog entry, unsigned work, claims that code was tested, edits to art or hot files. Start "
                      "your answer with APPROVE or REVISE.\n\nBRIEF:\n{brief}\n\nPROGRAMMER OUTPUT:\n{code_output}"
-                     "\n\nFINAL BUG REPORT:\n{bug_report}\n\nREVIEW REPORTS:\n{reviews}"),
+                     "\n\nFINAL BUG REPORT:\n{bug_report}\n\nGODOT TESTS ON THE USER'S PC (latest):\n{tests}\n\nREVIEW REPORTS:\n{reviews}"),
         expected="A verdict line (APPROVE or REVISE) followed by severity-ranked issues.",
         inputs={"brief": brief, "code_output": code_output or "(no code this run)", "bug_report": bug_report or "(no bug report)",
+                "tests": shift.tests or "(not run)",
                 "reviews": "\n\n".join(f"FROM {t.upper()}:\n{x}" for t, x in reviewers) or "(none)"}) \
         or "(not reviewed: the Boss is switched off)"
     notes = "\n\n".join(f"{title_of(r)} - {t}:\n{clip(x, 2500)}" for r, t, x in shift.history if r != "programmer")
@@ -1237,6 +1296,9 @@ def apply_and_publish(shift, brief, code_output, review, archive, current, today
     new_version = bump_version(current, minor=minor)
     model_label = PROVIDER_USED.get("programmer", "unknown model").replace("(", "model id ").replace(")", "")
     entry = signed_changelog_entry(entry_match.group(1), new_version, today, model_label)
+    if shift.tests and "### Checks performed" in entry:   # facts the studio itself measured, not the programmer's claims
+        entry = entry.replace("### Checks performed", "### Checks performed\n- Run by the studio on the user's PC: "
+                              + shift.tests.splitlines()[0], 1)
     applied, skipped = apply_file_blocks(code_output)
     insert_changelog(entry)
     write_version(new_version)
@@ -1253,7 +1315,11 @@ def apply_and_publish(shift, brief, code_output, review, archive, current, today
         f"- Skipped: {'; '.join(skipped) if skipped else 'nothing'}",
         "",
         "### Execution status",
-        "The studio did not run Godot. Please run the project in Godot 4.7.2 before merging.",
+        "No one played the game. " + ("The studio ran the automated suites below on the user's PC." if shift.tests
+                                      else "The studio did not run Godot.") + " Please play it in Godot 4.7.2 before merging.",
+        "",
+        "### Godot tests run by the studio on the user's PC",
+        shift.tests[:3000] or "(local tests are off; CI runs the suites on this PR)",
         "",
         "### Boss verdict",
         review[:3000],
@@ -1267,6 +1333,7 @@ def apply_and_publish(shift, brief, code_output, review, archive, current, today
         "### Models",
         signature,
     ])
+    STATE.set(version=new_version, files=applied)
     message = publish(title, body, signature)
     return ("published" if "/pull/" in message else "failed"), message
 
