@@ -128,6 +128,7 @@ not a structural review or a fix. Full current-state evidence: [REVIEW_CONSOLIDA
 | B91 | Fixed | High | Studio launcher | Night Shift Dashboard.bat closed at once and never started the dashboard | launcher, 29 Nov 2026 | User: the debug launcher worked, this one did not; see details |
 | B92 | Fixed | High | Studio dashboard | a running night shift was killed when the dashboard closed (run 20261129-022724 stopped at Art Polish) | 0.59.12 | Sandbox test: the studio is started as its own process; see details |
 | B93 | Fixed | Low | Studio dashboard | "Lost connection to the dashboard" stayed on screen after a single missed refresh | 0.59.12 | Headless Chrome check in the build sandbox (not in CI); see details |
+| B105 | Fixed | Medium | Studio budgets | each step's token count included every earlier step that used the same AI connection, so spending grew too fast (and a provider that reported nothing counted as free) | 0.59.16 | Simulated night shift with CrewAI-style running totals; see details |
 
 ## Known limitations and design debt (not closed bugs)
 
@@ -1268,3 +1269,12 @@ then-current design wording do not override the current status, D150 or the late
 - Root cause: a single failed refresh showed the banner, and a successful refresh never removed it.
 - Expected / actual: the banner shows only while the dashboard is unreachable / it stayed for good after one missed refresh.
 - Regression / evidence: the banner appears after three failed refreshes in a row and clears on the next success. Checked in headless Chrome in the build sandbox.
+
+### B105 — token counts grew across steps that shared an AI connection
+
+- Found: by code review while checking the user's report that "the token counter is not working", 29 November 2026. The user's run 20261129-033059 had no counts at all because it ran on 0.59.12, before counting existed; the review of CrewAI 1.15 on the user's PC found the second problem.
+- Reported by: user (symptom); diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: 0.59.16.
+- Root cause: CrewAI totals a crew's usage from `agent.llm.get_token_usage_summary()`, a running total kept per LLM object since it was made. The studio reuses one LLM object per provider and model, so every step reported its own tokens plus all earlier steps on that connection. A provider that reported nothing gave 0 tokens and $0.
+- Expected / actual: each step counts its own tokens / counts grew step by step (and unreported usage looked free).
+- Regression / evidence: each step's tokens are now the difference of the connection's total before and after it, including failed attempts (they are billed too); if nothing is reported the count is estimated from the text (about 4 characters per token) and marked "about" in the log and "~" in the dashboard. Simulated night shift with a stand-in that keeps a running total per connection: every step counted 12,000 tokens, the run 648,000 for 54 steps. Not yet confirmed against a real provider bill.

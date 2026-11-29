@@ -40,6 +40,8 @@ FILE_RE = re.compile(r"(\d\d_[a-z0-9_]+(\.prompt)?\.(md|txt)|archive\.md|boss_re
 RESUMABLE = ("stopped", "budget", "failed", "lost")
 ALIVE_SECONDS = 60                                    # the studio writes a heartbeat every 10 seconds
 
+CHAT_PATH = STUDIO_DIR / "studio_memory" / "boss_chat.jsonl"
+ASK = {"proc": None, "id": "", "at": 0.0}
 SERVER = None
 LAST_SEEN = None      # last poll from the page
 BYE_AT = None         # the page said it was closing
@@ -246,7 +248,7 @@ def build_state():
         "task": (state or {}).get("task", ""),
         "planned": (state or {}).get("planned_steps", 0),
         "steps": [{k: s.get(k) for k in ("n", "role", "title", "status", "provider", "file", "started", "ended",
-                                         "tokens_in", "tokens_out", "cost", "prompt")} for s in steps],
+                                         "tokens_in", "tokens_out", "cost", "prompt", "estimated")} for s in steps],
         "spent_usd": (state or {}).get("spent_usd", 0.0), "spent_tokens": (state or {}).get("spent_tokens", 0),
         "budget_usd": (state or {}).get("budget_usd", 0.0), "budget_tokens": (state or {}).get("budget_tokens", 0),
         "unpriced": (state or {}).get("unpriced_models", []),
@@ -263,10 +265,24 @@ def build_state():
         "now": time.time(),
         "next_budget": {"usd": settings["run_budget_usd"], "tokens": settings["run_budget_tokens"]},
         "report": latest_report(runs),
+        "chat": read_chat(),
+        "chat_pending": chat_pending(),
+        "chat_error": chat_error(),
         "resumable": resumable(run, state, status),
         "outcome": (state or {}).get("outcome", ""),
         "resumed_from": (state or {}).get("resumed_from", ""),
     }
+
+
+def chat_error():
+    """If the last question's process ended without an answer, show why."""
+    proc = ASK["proc"]
+    if proc is None or proc.poll() is None or not ASK["id"]:
+        return ""
+    if any(m.get("id") == ASK["id"] + "-a" for m in read_chat(10)):
+        return ""
+    tail = read_text(STUDIO_DIR / "boss_chat_console.log", 1500).strip().splitlines()
+    return "The boss could not answer. " + (tail[-1] if tail else "")
 
 
 def latest_report(runs):
@@ -319,6 +335,41 @@ def save_key(provider, key):
 def key_status():
     env = read_env()
     return {p: bool(env.get(var)) for p, var in td.KEY_VARS.items()}
+
+
+def read_chat(limit=60):
+    out = []
+    for line in read_text(CHAT_PATH).splitlines()[-limit:]:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def chat_pending():
+    proc = ASK["proc"]
+    return proc is not None and proc.poll() is None
+
+
+def ask_boss(text):
+    """Send a question to the boss: it is answered by the studio in its own process (an AI call, so it costs a little)."""
+    text = (text or "").strip()[:4000]
+    if not text:
+        raise ValueError("Type a question first.")
+    if chat_pending():
+        raise ValueError("The boss is still answering your last question.")
+    message_id = f"m{int(time.time() * 1000)}"
+    CHAT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(CHAT_PATH, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"id": message_id, "role": "user", "text": text, "time": time.time()}, ensure_ascii=False) + "\n")
+    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    log = open(STUDIO_DIR / "boss_chat_console.log", "w", encoding="utf-8")
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    ASK.update(proc=subprocess.Popen([sys.executable, "-u", str(STUDIO_SCRIPT), "--ask", message_id], cwd=str(PROJECT_ROOT),
+                                     env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **kwargs),
+               id=message_id, at=time.time())
+    return message_id
 
 
 def start_studio(budget=None, resume=""):
@@ -513,6 +564,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"message": request_stop()})
         if path == "/api/kill":
             return self._json({"message": force_stop()})
+        if path == "/api/ask":
+            try:
+                ask_boss(body.get("text"))
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json({"message": ""})
         if path == "/api/orders":
             text = str(body.get("text", ""))[:20000]
             ORDERS.write_text(text, encoding="utf-8")
@@ -634,6 +691,42 @@ PAGE = r"""<!DOCTYPE html>
   .tag { font-size:11px; color:var(--trouble); margin-left:6px; }
   .meet { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:10px; }
   .meet .field { grid-template-columns: 150px minmax(0,1fr); margin-bottom:6px; }
+  .live-talk { grid-template-columns: minmax(0,1.3fr) minmax(0,1fr); }
+  @media (max-width: 1000px) { .live-talk { grid-template-columns: 1fr; } }
+  .chat { display:flex; flex-direction:column; }
+  .chat-log { flex:1; min-height:220px; max-height:420px; overflow:auto; display:flex; flex-direction:column; gap:8px; padding:4px 2px 8px; }
+  .bubble { max-width:88%; padding:8px 11px; border-radius:10px; white-space:pre-wrap; word-break:break-word; font-size:13px; line-height:1.5; }
+  .bubble.user { align-self:flex-end; background:#1f4f8a; border:1px solid #2c66ad; }
+  .bubble.boss { align-self:flex-start; background:var(--panel2); border:1px solid var(--line); }
+  .bubble.error { border-color:var(--fail); }
+  .bubble .who { display:block; font-size:11px; color:var(--dim); margin-bottom:3px; }
+  .bubble.thinking { color:var(--dim); font-style:italic; }
+  .chat-input { display:flex; gap:8px; align-items:flex-end; }
+  .chat-input textarea { min-height:52px; height:52px; }
+  .org { overflow-x:auto; padding:6px 0 18px; }
+  .org ul { display:flex; justify-content:center; padding:22px 0 0; margin:0; position:relative; list-style:none; }
+  .org li { position:relative; padding:22px 6px 0; display:flex; flex-direction:column; align-items:center; }
+  .org li::before, .org li::after { content:""; position:absolute; top:0; right:50%; width:50%; height:22px; border-top:2px solid #3a4150; }
+  .org li::after { right:auto; left:50%; border-left:2px solid #3a4150; }
+  .org li:only-child::before, .org li:only-child::after { display:none; }
+  .org li:only-child { padding-top:0; }
+  .org li:first-child::before, .org li:last-child::after { border:0 none; }
+  .org li:last-child::before { border-right:2px solid #3a4150; border-radius:0 8px 0 0; }
+  .org li:first-child::after { border-radius:8px 0 0 0; }
+  .org ul ul::before { content:""; position:absolute; top:0; left:50%; height:22px; border-left:2px solid #3a4150; }
+  .org > ul { padding-top:0; }
+  .node { background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:9px 11px; min-width:150px; max-width:200px; text-align:left;
+          cursor:pointer; transition:border-color .15s, transform .15s; }
+  .node:hover { border-color:var(--work); transform:translateY(-1px); }
+  .node.you { cursor:default; text-align:center; min-width:90px; background:#1f2a3a; border-color:#2c66ad; }
+  .node.lead { border-color:#c9a227; box-shadow:0 0 0 1px rgba(201,162,39,.25); }
+  .node.custom { border-color:var(--skip); }
+  .node.off { opacity:.45; border-style:dashed; }
+  .node .t { font-weight:600; font-size:13px; }
+  .node .d { font-size:11px; color:var(--dim); margin-top:2px; line-height:1.35; }
+  .node .chips { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
+  .chip { font-size:10.5px; padding:1px 6px; border-radius:99px; background:var(--panel2); border:1px solid var(--line); color:var(--dim); white-space:nowrap; }
+  .chip.gold { color:#e3c35a; border-color:#6b5a1f; } .chip.blue { color:#8cbcff; border-color:#2c4f80; } .chip.violet { color:#b9a3f0; border-color:#4b3b80; }
   .report { max-height:420px; overflow:auto; white-space:pre-wrap; font-size:13px; line-height:1.55; }
   select, input[type=number], input[type=text] { font:inherit; color:var(--text); background:#0f1115; border:1px solid var(--line); border-radius:6px; padding:4px 6px; }
   table { width:100%; border-collapse:collapse; }
@@ -693,10 +786,21 @@ PAGE = r"""<!DOCTYPE html>
       <div class="row" style="margin-top:6px"><button id="ordersBtn">Save orders</button><span class="muted" id="ordersNote"></span></div>
     </section>
   </div>
-  <section style="margin-bottom:14px">
-    <h2>The boss's report to you <span class="muted" id="reportRun" style="text-transform:none;letter-spacing:0"></span></h2>
-    <div id="report" class="report muted">No report yet. The boss reports at the end of every night shift.</div>
-  </section>
+  <div class="grid live-talk" style="margin-bottom:14px">
+    <section>
+      <h2>The boss's report to you <span class="muted" id="reportRun" style="text-transform:none;letter-spacing:0"></span></h2>
+      <div id="report" class="report muted">No report yet. The boss reports at the end of every night shift.</div>
+    </section>
+    <section class="chat">
+      <h2>Ask the boss</h2>
+      <div id="chatLog" class="chat-log"></div>
+      <div class="chat-input">
+        <textarea id="chatText" placeholder="Ask about the team, or give the boss an instruction. Enter sends; Shift+Enter is a new line."></textarea>
+        <button id="chatSend" class="primary">Send</button>
+      </div>
+      <div class="muted" style="font-size:11.5px;margin-top:4px">Each question is one AI call by the boss's model. What you tell it here, it remembers at the next night shift.</div>
+    </section>
+  </div>
   <div class="grid live-main">
     <section>
       <h2>Whole project</h2>
@@ -791,14 +895,20 @@ PAGE = r"""<!DOCTYPE html>
       </div>
     </section>
     <section>
-      <h2>Hierarchy</h2>
-      <div id="tree" class="tree"></div>
-      <h2 style="margin-top:18px">Cost of one night shift</h2>
+      <h2>Cost of one night shift</h2>
       <div id="cost"></div>
       <h2 style="margin-top:18px">Models</h2>
       <div id="models" class="muted" style="font-size:12.5px"></div>
     </section>
   </div>
+  <section style="margin-top:14px">
+    <h2>Hierarchy <span class="muted" style="text-transform:none;letter-spacing:0">· click a member to edit it · changes show here before you save</span></h2>
+    <div id="tree" class="org"></div>
+    <div class="row muted" style="font-size:11.5px;gap:14px">
+      <span><span class="chip gold">★ picks the task</span> reports to you</span><span><span class="chip blue">hosts</span> asks in a meeting</span>
+      <span><span class="chip violet">records</span> writes the minutes</span><span>dashed = switched off</span><span>violet border = a member you added</span>
+    </div>
+  </section>
 </div>
 
 <div id="tab-runs" class="tab">
@@ -909,7 +1019,8 @@ function stepRow(s, run) {
   const li = el("li", s.status === "running" ? "running" : "");
   const mid = el("div");
   mid.append(el("div", "", s.title));
-  const money = (s.tokens_in || s.tokens_out) ? ((s.tokens_in + s.tokens_out).toLocaleString() + " tokens" + (s.cost != null ? " · $" + s.cost.toFixed(4) : "")) : "";
+  const approx = s.estimated ? "~" : "";
+  const money = (s.tokens_in || s.tokens_out) ? (approx + (s.tokens_in + s.tokens_out).toLocaleString() + " tokens" + (s.cost != null ? " · " + approx + "$" + s.cost.toFixed(4) : "")) : "";
   const meta = [s.status, s.provider || "", s.started ? clock(s.started) : "", s.started ? dur(s.started, s.ended) : "", money].filter(Boolean).join(" · ");
   mid.append(el("div", "meta", meta));
   li.append(el("span", "n", s.n), el("span", "dot " + s.status), mid);
@@ -1010,6 +1121,24 @@ function render() {
 
   // minutes
   if (changed("relay", S.relay)) $("relay").textContent = S.relay || "No meeting yet in this run.";
+  // chat
+  if (changed("chat", [S.chat.length, S.chat_pending, S.chat_error, (S.chat[S.chat.length - 1] || {}).id])) {
+    const log = $("chatLog"); log.replaceChildren();
+    if (!S.chat.length) log.append(el("div", "muted", "Ask the boss anything: what the team is doing, why a step failed, what is next."));
+    for (const m of S.chat) {
+      const b = el("div", "bubble " + (m.role === "user" ? "user" : "boss") + (m.error ? " error" : ""));
+      const who = m.role === "user" ? "You · " + clock(m.time)
+        : (m.who || "Boss") + " · " + clock(m.time) + (m.provider ? " · " + m.provider.split(" ")[0] : "") +
+          (m.tokens ? " · " + (m.estimated ? "~" : "") + m.tokens.toLocaleString() + " tokens" : "") +
+          (m.cost != null ? " · " + (m.estimated ? "~" : "") + "$" + m.cost.toFixed(4) : "");
+      b.append(el("span", "who", who), document.createTextNode(m.text || ""));
+      log.append(b);
+    }
+    if (S.chat_pending) log.append(el("div", "bubble boss thinking", "The boss is looking into it..."));
+    if (S.chat_error) log.append(el("div", "bubble boss error", S.chat_error));
+    log.scrollTop = log.scrollHeight;
+    $("chatSend").disabled = S.chat_pending;
+  }
   // the boss's report
   if (changed("report", S.report)) {
     $("report").textContent = S.report ? S.report.text : "No report yet. The boss reports at the end of every night shift.";
@@ -1197,23 +1326,7 @@ function syncFromForm() { const c = collect(); CFG.team = c.roles; CFG.settings 
 let planTimer = null;
 function preview() {
   const c = collect(), roles = c.roles, s = c.settings;
-  const kids = (p) => CFG.order.filter((k) => (roles[k].reports_to || null) === p);
-  const box = $("tree"); box.replaceChildren();
-  box.append(el("div", "", "You"));
-  const seen = new Set();
-  const walk = (k, depth) => {
-    if (seen.has(k)) return; seen.add(k);
-    const hosts = s.meetings.filter((m) => m.host === k).length, recs = s.meetings.filter((m) => m.recorder === k).length;
-    const line = el("div", "", "  ".repeat(depth * 2) + "└ " + roleTitle(k) +
-      (k === s.lead ? "  ★ picks the task, reports to you" : "") + (hosts ? "  ● hosts " + hosts : "") + (recs ? "  ✎ records " + recs : "") +
-      (roles[k].custom ? "  (yours)" : "") + (roles[k].enabled ? "" : "  (off)"));
-    if (!roles[k].enabled) line.className = "muted";
-    box.append(line);
-    for (const kid of kids(k)) walk(kid, depth + 1);
-  };
-  for (const top of kids(null)) walk(top, 1);
-  const lost = CFG.order.filter((k) => !seen.has(k));
-  if (lost.length) box.append(el("div", "", "Reporting goes in a circle: " + lost.map(roleTitle).join(", ") + ". Give one of them a supervisor outside the circle."));
+  drawOrg(roles, s);
   clearTimeout(planTimer);
   planTimer = setTimeout(async () => {
     try {
@@ -1224,6 +1337,47 @@ function preview() {
       document.querySelectorAll("#meetings .meet").forEach((card, i) => { const n = card.querySelector(".m-calls"); if (n) n.textContent = (d.meetings[i] || 0) + " calls"; });
     } catch (e) {}
   }, 250);
+}
+function drawOrg(roles, s) {
+  const order = CFG.order.filter((k) => roles[k]);
+  const kids = (p) => order.filter((k) => (roles[k].reports_to || null) === p);
+  const live = Object.fromEntries(((S && S.roles) || []).map((r) => [r.key, r.status]));
+  const seen = new Set();
+  const node = (k) => {
+    const r = roles[k];
+    const box = el("div", "node" + (k === s.lead ? " lead" : "") + (r.custom ? " custom" : "") + (r.enabled ? "" : " off"));
+    box.title = "Edit " + r.title;
+    box.onclick = () => editMember(k);
+    box.append(el("div", "t", r.title));
+    if (r.does || r.task) box.append(el("div", "d", (r.does || r.task).slice(0, 90)));
+    const chips = el("div", "chips");
+    if (k === s.lead) chips.append(el("span", "chip gold", "★ picks the task"));
+    const hosts = s.meetings.filter((m) => m.enabled && m.host === k).map((m) => m.name);
+    const recs = s.meetings.filter((m) => m.enabled && (m.recorder || m.host) === k).map((m) => m.name);
+    if (hosts.length) chips.append(el("span", "chip blue", "hosts " + hosts.length));
+    if (recs.length) chips.append(el("span", "chip violet", "records " + recs.length));
+    chips.append(el("span", "chip", r.providers.map((p) => CFG.labels[p]).slice(0, 2).join(" › ") + (r.providers.length > 2 ? " ›…" : "")));
+    if (r.budget_usd) chips.append(el("span", "chip", "$" + r.budget_usd + "/shift"));
+    if (live[k] && ["WORKING", "TROUBLE"].includes(live[k])) chips.append(el("span", "pill " + live[k], live[k]));
+    box.append(chips);
+    return box;
+  };
+  const branch = (k) => {
+    if (seen.has(k)) return null;
+    seen.add(k);
+    const li = el("li"); li.append(node(k));
+    const children = kids(k).map(branch).filter(Boolean);
+    if (children.length) { const ul = el("ul"); ul.append(...children); li.append(ul); }
+    return li;
+  };
+  const rootUl = el("ul"); const you = el("li");
+  you.append(el("div", "node you", "You"));
+  const tops = kids(null).map(branch).filter(Boolean);
+  if (tops.length) { const ul = el("ul"); ul.append(...tops); you.append(ul); }
+  rootUl.append(you);
+  const box = $("tree"); box.replaceChildren(rootUl);
+  const lost = order.filter((k) => !seen.has(k));
+  if (lost.length) box.append(el("div", "muted", "Reporting goes in a circle: " + lost.map((k) => roles[k].title).join(", ") + ". Give one of them a supervisor outside the circle."));
 }
 function memberForm(m, isNew) {
   const d = CFG.prompts[m.key] || {};
@@ -1370,6 +1524,14 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawe
 $("ordersBtn").onclick = async () => { const d = await act("/api/orders", {text: $("orders").value}); if (d) $("ordersNote").textContent = d.message; };
 $("saveSetup").onclick = saveSetup; $("resetSetup").onclick = resetSetup;
 $("addMember").onclick = addMember;
+async function sendChat() {
+  const text = $("chatText").value.trim();
+  if (!text) return;
+  try { await api("/api/ask", {text}); $("chatText").value = ""; drawn.chat = null; poll(); }
+  catch (e) { banner(e.message, true); }
+}
+$("chatSend").onclick = sendChat;
+$("chatText").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); } });
 $("addMeeting").onclick = () => {
   syncFromForm();
   CFG.settings.meetings.push({name: "New meeting", when: "after_planning", host: "visionary", recorder: "archivist", attendees: [],

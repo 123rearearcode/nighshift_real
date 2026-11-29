@@ -268,7 +268,7 @@ class RunState:
     def finish_step(self, step, status, provider="", file="", usage=None):
         step.update(status=status, provider=provider, file=file, ended=time.time())
         if usage:
-            step.update(tokens_in=usage["in"], tokens_out=usage["out"], cost=usage["cost"])
+            step.update(tokens_in=usage["in"], tokens_out=usage["out"], cost=usage["cost"], estimated=usage.get("estimated", False))
             self.data["spent_tokens"] += usage["in"] + usage["out"]
             self.data["spent_usd"] = round(self.data["spent_usd"] + (usage["cost"] or 0.0), 6)
             mine = self.data["spent_by_role"].setdefault(step["role"], {"usd": 0.0, "tokens": 0})
@@ -289,7 +289,12 @@ def heartbeat():
         STATE.write()
 
 
+ASKING = False   # True while answering a chat question: the Stop button belongs to the night shift
+
+
 def check_stop():
+    if ASKING:
+        return
     if STOP_FLAG.exists():
         try:
             STOP_FLAG.unlink()
@@ -336,15 +341,56 @@ def get_llm(provider, model):
     return _llm_cache[(provider, model)]
 
 
-def usage_of(result, settings, model):
-    """Tokens and dollars of one finished call, from CrewAI's token count."""
-    metrics = getattr(result, "token_usage", None)
-    tokens_in = int(getattr(metrics, "prompt_tokens", 0) or 0)
-    tokens_out = int(getattr(metrics, "completion_tokens", 0) or 0)
-    if not tokens_in and not tokens_out:
-        tokens_in = int(getattr(metrics, "total_tokens", 0) or 0)
-    return {"in": tokens_in, "out": tokens_out, "model": model,
-            "cost": td.cost_of(settings, model, tokens_in, tokens_out)}
+def llm_totals(llm):
+    """The connection's running token total (CrewAI keeps one per LLM object), or None if it has none."""
+    try:
+        summary = llm.get_token_usage_summary()
+    except Exception:
+        return None
+    return (int(getattr(summary, "prompt_tokens", 0) or 0), int(getattr(summary, "completion_tokens", 0) or 0),
+            int(getattr(summary, "total_tokens", 0) or 0))
+
+
+def usage_between(before, after, result, settings, model, prompt_chars, answer_chars):
+    """Tokens and dollars of one step. CrewAI's totals grow across steps that share a connection, so the step's
+    share is the difference before and after it. If nothing was reported, estimate from the text (about 4
+    characters per token) and say so."""
+    tokens_in = tokens_out = 0
+    if before is not None and after is not None:
+        tokens_in, tokens_out = after[0] - before[0], after[1] - before[1]
+        if not tokens_in and not tokens_out and after[2] > before[2]:
+            tokens_in = after[2] - before[2]
+    if not tokens_in and not tokens_out and result is not None:
+        metrics = getattr(result, "token_usage", None)
+        tokens_in = int(getattr(metrics, "prompt_tokens", 0) or 0)
+        tokens_out = int(getattr(metrics, "completion_tokens", 0) or 0)
+    estimated = False
+    if not tokens_in and not tokens_out and (prompt_chars or answer_chars):
+        tokens_in, tokens_out, estimated = prompt_chars // 4, answer_chars // 4, True
+    return {"in": max(0, tokens_in), "out": max(0, tokens_out), "model": model, "estimated": estimated,
+            "cost": td.cost_of(settings, model, max(0, tokens_in), max(0, tokens_out))}
+
+
+def add_usage(total, extra):
+    if not extra:
+        return total
+    if not total:
+        return dict(extra)
+    total = dict(total, **{"in": total["in"] + extra["in"], "out": total["out"] + extra["out"],
+                           "estimated": total["estimated"] or extra["estimated"]})
+    if total.get("cost") is not None and extra.get("cost") is not None:
+        total["cost"] = total["cost"] + extra["cost"]
+    elif extra.get("cost") is not None and total.get("cost") is None:
+        total["cost"] = None
+    return total
+
+
+class StepFailed(RuntimeError):
+    """Every provider failed; carries the tokens the failed attempts still used."""
+
+    def __init__(self, message, usage=None):
+        super().__init__(message)
+        self.usage = usage
 
 
 def run_stage(stage, description, expected_output, inputs):
@@ -353,7 +399,8 @@ def run_stage(stage, description, expected_output, inputs):
     team, settings = team_now()   # read before every call: dashboard changes apply from the next step
     role = td.role_prompt(team, stage)
     retries, delay = settings["retries"], settings["retry_delay"]
-    failures = []
+    failures, spent = [], None
+    prompt_chars = len(description) + sum(len(str(v)) for v in inputs.values())
     for provider in team[stage]["providers"]:
         model = td.resolve_model(team, settings, stage, provider, os.environ)
         try:
@@ -368,34 +415,42 @@ def run_stage(stage, description, expected_output, inputs):
             log(f"{stage}: {provider} skipped, no API key")
             continue
         for attempt in range(1, retries + 1):
+            before = None
             check_stop()
             try:
                 log(f"{stage}: trying {provider} ({model}), attempt {attempt}")
                 agent = Agent(role=role["role"], goal=role["goal"], backstory=role["backstory"],
-                              verbose=True, allow_delegation=False, llm=llm, tools=READ_TOOLS)
+                              verbose=False, allow_delegation=False, llm=llm, tools=READ_TOOLS)
                 task = Task(description=description, expected_output=expected_output, agent=agent)
-                crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=True)
+                crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+                before = llm_totals(llm)
+                result = None
                 result = crew.kickoff(inputs=inputs)
                 text = (getattr(result, "raw", None) or str(result)).strip()
                 if not text:
                     raise RuntimeError("empty response")
                 used = f"{provider} ({model})"
                 PROVIDER_USED[stage] = used
-                usage = usage_of(result, settings, model)
+                usage = add_usage(spent, usage_between(before, llm_totals(llm), result, settings, model, prompt_chars, len(text)))
                 cost = "unknown cost" if usage["cost"] is None else f"${usage['cost']:.4f}"
-                log(f"{stage}: done via {provider} ({usage['in'] + usage['out']} tokens, {cost})")
+                approx = "about " if usage["estimated"] else ""
+                log(f"{stage}: done via {provider} ({approx}{usage['in'] + usage['out']} tokens, {approx}{cost})")
                 return text, used, usage
             except StopRequested:
                 raise
             except Exception as exc:
                 message = str(exc)
+                if "before" in locals() and before is not None:   # a failed attempt can still have used tokens
+                    wasted = usage_between(before, llm_totals(llm), None, settings, model, 0, 0)
+                    if wasted["in"] or wasted["out"]:
+                        spent = add_usage(spent, wasted)
                 failures.append(f"{provider} attempt {attempt}: {type(exc).__name__}: {message[:300]}")
                 log(f"{stage}: {provider} failed: {message[:200]}")
                 if any(marker in message for marker in NON_RETRYABLE_MARKERS):
                     break
                 if attempt < retries:
                     time.sleep(delay)
-    raise RuntimeError(f"All providers failed for '{stage}':\n" + "\n".join(failures))
+    raise StepFailed(f"All providers failed for '{stage}':\n" + "\n".join(failures), spent)
 
 
 def read_project(rel, limit=None):
@@ -764,7 +819,7 @@ class Shift:
             STATE.finish_step(record, "stopped")
             raise
         except Exception as exc:
-            STATE.finish_step(record, "failed")
+            STATE.finish_step(record, "failed", usage=getattr(exc, "usage", None))
             if critical:
                 raise
             log(f"{role}: gave up on this step, the team carries on without it ({str(exc)[:200]})")
@@ -982,10 +1037,15 @@ def night_shift(run_dir, team, settings, carry):
                      "tasks, and search for any script the directive touches. Never guess what a file contains. Name the "
                      "files you read. Choose the single task marked 'next' in docs/roadmap.json that best fits. Write a "
                      "three-point technical brief whose first line names the task id. Do not choose work reserved for "
-                     "another agent. Do not build anything in docs/DESIGN_PROPOSALS.md unless the directive asks for it."
-                     "\n\nDIRECTIVE:\n{directive}\n\nYOUR LAST REPORT TO THE USER:\n{last_report}"),
+                     "another agent. Do not build anything in docs/DESIGN_PROPOSALS.md unless the directive asks for it. "
+                     "The team can only read and edit files: it cannot run Godot, playtest, take screenshots or approve "
+                     "art. Choose a task, or the part of a task, that can be finished by editing files; leave anything "
+                     "that needs a human playtest or a Godot run to the user and say so in your brief. Follow what the "
+                     "user told you in the chat."
+                     "\n\nDIRECTIVE:\n{directive}\n\nYOUR LAST REPORT TO THE USER:\n{last_report}"
+                     "\n\nRECENT CHAT WITH THE USER:\n{chat}"),
         expected="A three-point technical brief whose first line names one roadmap task id.",
-        inputs={"directive": directive, "last_report": last_report}, critical=True)
+        inputs={"directive": directive, "last_report": last_report, "chat": recent_chat(12, 5000)}, critical=True)
     if not brief:
         raise RuntimeError("Nobody could pick the task: the lead is switched off.")
     STATE.set(task=brief.strip().splitlines()[0][:200])
@@ -1211,5 +1271,104 @@ def apply_and_publish(shift, brief, code_output, review, archive, current, today
     return ("published" if "/pull/" in message else "failed"), message
 
 
+# ---------------------------------------------------------------------------
+# 4. Ask the boss: the dashboard's chat
+# ---------------------------------------------------------------------------
+CHAT_PATH = MEMORY_DIR / "boss_chat.jsonl"
+
+
+def read_chat():
+    messages = []
+    try:
+        for line in CHAT_PATH.read_text(encoding="utf-8").splitlines():
+            try:
+                messages.append(json.loads(line))
+            except ValueError:
+                pass
+    except OSError:
+        pass
+    return messages
+
+
+def recent_chat(count, chars):
+    lines = [f"{'User' if m.get('role') == 'user' else m.get('who', 'Boss')}: {m.get('text', '')}" for m in read_chat()[-count:]]
+    return clip("\n\n".join(lines), chars) or "(no chat yet)"
+
+
+def team_briefing():
+    """What the boss knows right now: the newest night shift, its steps and outputs, the minutes, the last report."""
+    team, settings = team_now()
+    parts = ["THE TEAM:\n" + tree_text(team)]
+    runs = sorted((p for p in RUNS_DIR.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True) if RUNS_DIR.exists() else []
+    if runs:
+        run = runs[0]
+        try:
+            state = json.loads((run / "run_state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            state = {}
+        alive = state.get("status") == "running" and time.time() - state.get("alive_at", 0) < 60
+        status = "running now" if alive else (state.get("status") or "unknown")
+        steps = state.get("steps", [])
+        lines = [f"{s['n']}. {s['title']}: {s['status']}" + (f" ({s.get('provider')})" if s.get("provider") else "")
+                 + (f", ${s['cost']:.4f}" if isinstance(s.get("cost"), (int, float)) else "") for s in steps]
+        parts.append(f"NEWEST NIGHT SHIFT: {run.name}, {status}. Task: {state.get('task') or 'not chosen yet'}. "
+                     f"Spent ${state.get('spent_usd', 0):.2f}, {state.get('spent_tokens', 0):,} tokens; "
+                     f"up to {state.get('planned_steps', '?')} steps. {state.get('message', '')}\nSTEPS:\n" + "\n".join(lines))
+        outputs = []
+        for s in steps[-12:]:
+            path = run / (s.get("file") or "-")
+            if s.get("file") and path.exists():
+                outputs.append(f"--- {s['title']} ---\n" + clip(path.read_text(encoding="utf-8", errors="replace"), 1500))
+        if outputs:
+            parts.append("LATEST OUTPUTS:\n" + "\n\n".join(outputs))
+        if state.get("relay"):
+            parts.append("LATEST MEETING MINUTES:\n" + clip(state["relay"], 3000))
+        log_path = run / "00_steps.txt"
+        if log_path.exists():
+            parts.append("LATEST ACTIVITY:\n" + "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]))
+    report = recent_memory("boss_reports.md", 4000)
+    if report:
+        parts.append("YOUR LAST REPORTS:\n" + report)
+    bugs = recent_memory("open_bugs.md", 2000)
+    if bugs:
+        parts.append("OPEN BUGS:\n" + bugs)
+    return "\n\n".join(parts)
+
+
+def ask_boss(message_id):
+    """Answer one question from the dashboard's chat and append the answer to boss_chat.jsonl."""
+    global ASKING
+    ASKING = True
+    messages = read_chat()
+    question = next((m for m in messages if m.get("id") == message_id and m.get("role") == "user"), None)
+    if question is None:
+        return
+    team, settings = team_now()
+    boss = settings["lead"] if team.get(settings["lead"], {}).get("enabled") else "reviewer"
+    history = "\n\n".join(f"{'User' if m.get('role') == 'user' else m.get('who', 'Boss')}: {m.get('text', '')}"
+                           for m in messages[-12:] if m.get("id") != message_id)
+    answer = {"id": message_id + "-a", "role": "boss", "who": td.title(team, boss), "time": time.time()}
+    try:
+        text, used, usage = run_stage(
+            boss,
+            description=("The user, who owns the studio, asks you a question in the dashboard's chat. Answer as the boss of "
+                         "the team: plainly and precisely, from what is really in the team's state below. Use your tools to "
+                         "read project files when the question needs them. Say so when something is not known. If the user "
+                         "gives an instruction for the team, confirm it and say you will act on it at the next night shift."
+                         "\n\nTHE QUESTION:\n{question}\n\nEARLIER IN THE CHAT:\n{history}\n\nTHE TEAM RIGHT NOW:\n{briefing}"),
+            expected_output="A clear answer to the user.",
+            inputs={"question": question.get("text", ""), "history": history or "(nothing earlier)", "briefing": team_briefing()})
+        answer.update(text=text, provider=used, tokens=usage["in"] + usage["out"], cost=usage["cost"],
+                      estimated=usage["estimated"])
+    except Exception as exc:
+        answer.update(text=f"The boss could not answer: {str(exc)[:600]}", error=True)
+    MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+    with open(CHAT_PATH, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(answer, ensure_ascii=False) + "\n")
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--ask":
+        ask_boss(sys.argv[2])
+    else:
+        main()

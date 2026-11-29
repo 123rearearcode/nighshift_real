@@ -142,6 +142,53 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.16 - 2026-11-29 - Night Shift studio: ask the boss, org chart, token counting fixed
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: 0.59.15 (PR #117, not yet merged; this PR includes it)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. No live model call was made. Checked in the build sandbox with a stand-in AI: per-step token counts
+with CrewAI-style running totals per connection; the estimate when nothing is reported; a chat question answered from the
+team's state. The dashboard was driven in headless Chrome (org chart, chat, a failed answer shown). The user's PC run
+20261129-033059 was read: it ran on 0.59.12 (no counting yet), and the Anthropic account reported a low credit balance.
+
+### Added / Changed / Fixed / Removed
+- Ask the boss: a chat on the Live tab. Each question is answered by the lead's model in its own process, from the
+  newest night shift's state (steps, latest outputs, minutes, activity), the last reports, open bugs and the team setup;
+  it can read project files. Answers show the model, tokens and cost. The chat is kept in studio_memory/boss_chat.jsonl
+  and the lead reads the recent chat when it picks the next task, so instructions given there reach the team.
+- Org chart: Team setup shows the hierarchy as connected boxes under "You": name, job, who picks the task, meetings it
+  hosts or records, model order, budget, live status. It follows unsaved edits; clicking a member opens its editor.
+- Fixed B105: per-step token counts no longer include earlier steps on the same connection; failed attempts count; an
+  unreported count is estimated and marked (~).
+- The lead is told the team can only edit files (no Godot run, playtest or art approval) and must pick work it can finish.
+  In run 20261129-033059 it chose a task that needed Godot runs and the programmer rightly refused to invent results.
+- CrewAI's verbose console output is off (one run had written a 32 MB console log); the step log is unchanged.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/nightshift_studio.py` | M | Per-step token difference, estimate, --ask chat mode, lead rule, quieter console |
+| `tools/studio/studio_dashboard.py` | M | Ask-the-boss chat, org chart, estimate markers |
+| `docs/BUGS.md` | M | B105 |
+| `project.godot` | M | Version 0.59.16 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.16 |
+| `README.md` | M | Title shows v0.59.16 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shift with running totals per connection: 12,000 tokens per step, 648,000 for 54 steps; with no usage
+  reported: estimates marked "about".
+- Simulated chat question: answered with provider, tokens and cost recorded.
+- Headless Chrome: org chart with all members and the user at the top; a click opens the editor; an unsaved change of
+  supervisor moves the box; the chat shows questions, answers and a failure message; no script errors.
+- Project checks and bug register: see CI.
+- Not done: live model calls (the counts are unconfirmed against a provider bill), Godot run, the dashboard on Windows.
+
+
 ## 0.59.15 - 2026-11-29 - Night Shift studio: continuity, the boss's report, your own members, designed meetings
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
