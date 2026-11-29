@@ -159,6 +159,308 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.16 - 2026-11-29 - Night Shift studio: ask the boss, org chart, token counting fixed
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: 0.59.15 (PR #117, not yet merged; this PR includes it)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. No live model call was made. Checked in the build sandbox with a stand-in AI: per-step token counts
+with CrewAI-style running totals per connection; the estimate when nothing is reported; a chat question answered from the
+team's state. The dashboard was driven in headless Chrome (org chart, chat, a failed answer shown). The user's PC run
+20261129-033059 was read: it ran on 0.59.12 (no counting yet), and the Anthropic account reported a low credit balance.
+
+### Added / Changed / Fixed / Removed
+- Ask the boss: a chat on the Live tab. Each question is answered by the lead's model in its own process, from the
+  newest night shift's state (steps, latest outputs, minutes, activity), the last reports, open bugs and the team setup;
+  it can read project files. Answers show the model, tokens and cost. The chat is kept in studio_memory/boss_chat.jsonl
+  and the lead reads the recent chat when it picks the next task, so instructions given there reach the team.
+- Org chart: Team setup shows the hierarchy as connected boxes under "You": name, job, who picks the task, meetings it
+  hosts or records, model order, budget, live status. It follows unsaved edits; clicking a member opens its editor.
+- Fixed B105: per-step token counts no longer include earlier steps on the same connection; failed attempts count; an
+  unreported count is estimated and marked (~).
+- The lead is told the team can only edit files (no Godot run, playtest or art approval) and must pick work it can finish.
+  In run 20261129-033059 it chose a task that needed Godot runs and the programmer rightly refused to invent results.
+- CrewAI's verbose console output is off (one run had written a 32 MB console log); the step log is unchanged.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/nightshift_studio.py` | M | Per-step token difference, estimate, --ask chat mode, lead rule, quieter console |
+| `tools/studio/studio_dashboard.py` | M | Ask-the-boss chat, org chart, estimate markers |
+| `docs/BUGS.md` | M | B105 |
+| `project.godot` | M | Version 0.59.16 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.16 |
+| `README.md` | M | Title shows v0.59.16 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shift with running totals per connection: 12,000 tokens per step, 648,000 for 54 steps; with no usage
+  reported: estimates marked "about".
+- Simulated chat question: answered with provider, tokens and cost recorded.
+- Headless Chrome: org chart with all members and the user at the top; a click opens the editor; an unsaved change of
+  supervisor moves the box; the chat shows questions, answers and a failure message; no script errors.
+- Project checks and bug register: see CI.
+- Not done: live model calls (the counts are unconfirmed against a provider bill), Godot run, the dashboard on Windows.
+
+
+## 0.59.15 - 2026-11-29 - Night Shift studio: continuity, the boss's report, your own members, designed meetings
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.14 (PR #116)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. No live model call was made. Simulated night shifts in the build sandbox (stand-in AI that fills every
+prompt as CrewAI would): the default setup (54 steps: two meetings with minutes and one reconvene round); a run stopped
+after 20 steps and then continued (20 steps reused, 34 run, automatic report on the stop); a setup made in the dashboard
+with a renamed built-in member, a new member in the review phase and a new meeting reconvening twice (69 steps). The
+dashboard was driven in headless Chrome. Nothing has been seen on the user's PC yet.
+
+### Added / Changed / Fixed / Removed
+- Continuity: a night shift that stopped, failed, hit its budget, or finished without publishing can be continued from
+  Start ("Continue the unfinished night shift"). The new run reuses every finished step at no cost (status "reused") and
+  picks up at the step it stopped on, including a second try at the pull request. The lead also reads the last report.
+- The boss's report: at the end of every night shift the boss reports to the user in detail: what was done, what is in
+  progress, what is next, what it needs from the user, problems, spending. If a night shift ends early the studio writes
+  an automatic report (no AI call). Reports appear on the Live tab and in a new Reports tab, and build a history in
+  studio_memory/boss_reports.md. The lead now reports to the user at the top of the hierarchy.
+- Inspecting: every step keeps the exact instructions its member was given (NN_kind.prompt.md, without the shared project
+  context); the dashboard shows them with an Instructions button next to each step's Output.
+- Members: every member's name, one-line job, role name, goal, backstory and standing orders are editable. New members
+  can be added in the dashboard (name, task, phase, supervisor, models, budget) and deleted; up to 12. A new member works
+  in planning, checks (its findings go into the archivist's bug report) or review (the boss reads it), attends meetings
+  and reports up the hierarchy.
+- Meetings: a list the user designs (up to 8): name, when (start, after planning, after the build, before the review, end),
+  host, recorder, attendees, agenda, structure, and how often to reconvene. In a round table the host asks each attendee a
+  question; the recorder (the archivist by default) writes precise minutes and conclusions for each member's area (FOR
+  role: ...), sends them out, and the meeting reconvenes on them; each attendee confirms or corrects and says what it does
+  next; the recorder writes the final minutes. Conclusions reach each member's later steps. The minutes are kept in
+  studio_memory/minutes.md and in the host's and recorder's notes. The old single meeting setup is converted.
+- The step count (and the call count in Team setup) is now computed in one place, team_defaults.plan_count.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/team_defaults.py` | M | Editable and custom members, meeting list, phases, shared step count |
+| `tools/studio/nightshift_studio.py` | M | Continue runs, saved instructions, minutes and reconvening, custom members, boss report |
+| `tools/studio/studio_dashboard.py` | M | Report panel and Reports tab, Instructions, Continue at Start, member and meeting editors |
+| `project.godot` | M | Version 0.59.15 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.15 |
+| `README.md` | M | Title shows v0.59.15 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shifts: default, stop then continue, custom member and meeting.
+- Headless Chrome: report panel, Instructions, Continue offered at Start, member added, built-in member renamed, meeting
+  added with its call count, setup saved, Reports tab, no script errors.
+- Project checks and bug register: see CI.
+- Not done: live model calls, Godot run, the dashboard on Windows.
+
+### Open decisions
+- The default setup is now up to 54 calls per night shift (two meetings with every member and a reconvene round are 38
+  of them). Fewer attendees, check-in meetings or no reconvening cut that; Team setup shows the count.
+
+
+## 0.59.14 - 2026-11-29 - Night Shift studio: budgets, spending, Mistral, API keys
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: 0.59.13 (PR #115, not yet merged; this PR includes it)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. No live model call was made. Simulated night shifts in the build sandbox (stand-in AI that reports
+12,000 tokens per call) checked: a $0.20 run budget stops the run after the step that crosses it; a member over its own
+budget is skipped while the team carries on; the programmer's fix round is skipped when its budget is used up; Mistral
+that cannot load is skipped and the next provider takes over. The dashboard was driven in headless Chrome against a test
+.env. Prices are list prices found on 29 November 2026; the Gemini 3.8 Flash output price is an estimate.
+
+### Added / Changed / Fixed / Removed
+- Spending: every finished step records its input and output tokens (CrewAI's count) and its cost from a price table.
+  run_state.json keeps totals for the run and per member.
+- Budgets: Start opens a dialog to set the most dollars and/or tokens for this night shift (remembered for next time).
+  The studio checks before every step and stops with status "Budget reached" once the limit is crossed. Each member can
+  also have its own budget per night shift (Team setup); a member over it is skipped, and if the lead or the first
+  programmer step is over, the run stops.
+- Prices: Team setup lists every model in use with its input and output price per million tokens, editable. A model with
+  no price is still counted in tokens and named on the Live tab.
+- Mistral: added as a fourth provider, last in every member's order (default model mistral/mistral-large-latest). It goes
+  through CrewAI's LiteLLM add-on; "Set up Mistral.bat" (outside the repo) installs it for the CrewAI version in use. A
+  provider that cannot load is skipped with a hint instead of failing the step.
+- API keys: Team setup has a box per provider to paste a key. It is written to the .env file in the studio folder (that
+  line only; the old file is kept as .env.backup). The dashboard shows only whether a key is set, never the key.
+- Live tab: spent so far against the budget, tokens and dollars per step, dollars per member. Runs tab: spent per run.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/team_defaults.py` | M | Mistral, prices, cost, run and member budgets |
+| `tools/studio/nightshift_studio.py` | M | Token and cost tracking, budget checks, Mistral key and load fallback |
+| `tools/studio/studio_dashboard.py` | M | Start dialog, spending, budgets, prices, API keys, fourth provider |
+| `project.godot` | M | Version 0.59.14 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.14 |
+| `README.md` | M | Title shows v0.59.14 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shifts: run budget, member budget, critical member budget, Mistral load failure, default setup.
+- Headless Chrome: spending shown per run, step and member; a malformed key refused; a key saved without touching the
+  other lines (backup equal to the old file); budgets and an edited price saved; the Start dialog starts a run with its budget.
+- Project checks and bug register: see CI.
+- Not done: live model calls (so CrewAI's real token counts are unconfirmed), Godot run, the dashboard on Windows.
+
+
+## 0.59.13 - 2026-11-29 - Night Shift studio: everything configurable in the dashboard
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.12 (PR #113)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. No live model call was made. Simulated night shifts in the build sandbox (AI library replaced by a
+stand-in that fills every prompt as CrewAI would) used a custom per-member model, a custom team model, standing orders,
+one try per provider, shorter meeting answers and publishing off; the default setup still ran its 37 steps. The new
+setup screens were driven in headless Chrome. Not yet seen on the user's PC.
+
+### Added / Changed / Fixed / Removed
+- The dashboard's Team setup tab now also sets:
+  - the model for each provider (Claude, ChatGPT, Gemini) for the whole team; empty keeps the .env setting, then the built-in id;
+  - per member: its own model for each provider, its goal, its backstory, and standing orders added to every step it does
+    (Edit button; empty boxes keep the built-in text, shown in grey);
+  - tries per provider and the wait between tries;
+  - whether a night shift applies its change and opens a draft PR, or only keeps it in the run folder;
+  - how much of HANDOFF.md everyone reads, the longest meeting answer, the most bullets in a relay, the dashboard refresh.
+- Model ids are checked: each must start with its provider (anthropic/, openai/, gemini/). A wrong one is refused with a message.
+- The studio reads all of this before every call, so a change applies from the next step.
+- The built-in instructions moved from the studio into team_defaults.py, so the dashboard can show them.
+- Fixed in code and kept out of the dashboard on purpose: the folders the studio may write (scripts/, scenes/, docs/,
+  tools/, CHANGELOG.md, project.godot), the hot files it skips, and the output format the programmer must use. These
+  are the project's rules (AGENTS.md), not team preferences.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/team_defaults.py` | M | Built-in instructions and models; new settings, checks and model resolution |
+| `tools/studio/nightshift_studio.py` | M | Reads models, retries, instructions, lengths and publishing from the setup |
+| `tools/studio/studio_dashboard.py` | M | Models and reliability, Output and reading, member editor |
+| `project.godot` | M | Version 0.59.13 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.13 |
+| `README.md` | M | Title shows v0.59.13 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shifts: custom models used where set, standing orders reach only that member, publishing off leaves
+  the change in the run folder, default setup unchanged.
+- Headless Chrome: member editor opens, a wrong model id is refused, valid edits save to studio_config.json and show on
+  the Live tab, no script errors.
+- Project checks and bug register: see CI.
+- Not done: live model calls, Godot run, the dashboard on Windows.
+
+
+## 0.59.12 - 2026-11-29 - Night Shift studio: team hierarchy, meetings, fix rounds, new dashboard
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.11 (PR #111)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes. A feature-sized change kept at
+  patch level because 0.60.0 is reserved for the code checker)
+
+### Execution status
+Godot was not run. No live model call was made. The studio was run end to end in the build sandbox with the AI library
+replaced by a stand-in that fills every prompt exactly as CrewAI would: default setup (37 steps, two round-table meetings,
+one fix round), a changed setup (13 steps: manager leads, visionary off, check-in meetings hosted by the archivist, a
+reporting loop broken automatically), and a stop request mid-run. The dashboard was served in the sandbox and driven in
+headless Chrome. Nothing here has been seen on the user's PC yet.
+
+### Added / Changed / Fixed / Removed
+- The boss (Claude) now picks the task; the team manager (Gemini) turns it into a work plan. Who leads is a setting.
+- Hierarchy: every member reports to someone. A finished piece of work goes to the member's supervisor, and further up
+  as far as the "hierarchy distance" setting allows. Each member is told where it sits and gets its supervisor's output.
+- Meetings: the visionary hosts them (after planning and after the build by default). Round table: it asks each member a
+  question, they answer, it relays the important points to everyone and sends notes to single members. Check-in: it reads
+  the work and relays (one call). Host, style, timing and attendees are settings.
+- Memory: each member remembers the archivist's records of its last N runs; the visionary keeps 20 by default plus its
+  own meeting notes (studio_memory/, outside the repo).
+- Fix rounds: bug checker and performance tester report to the archivist, who sends one bug report (with old open bugs
+  for the same files) to the programmer; the programmer fixes and resubmits. 1 round by default, up to 3.
+- A member that fails on every provider no longer stops the run unless it is the lead or the programmer.
+- Each run writes run_state.json (every step, status, provider, times, relay) and a heartbeat.
+- After publishing, the studio returns the checkout to its original branch, so the launcher's git pull keeps updating main.
+- The studio reads orders from the dashboard's order box (daily_directives.txt in the studio folder) first.
+- Added `tools/studio/team_defaults.py`: roles, defaults and the saved setup, shared by the studio and the dashboard.
+- Rewrote the dashboard: Live tab (tonight's task, step x of up to y, every step with its provider and time, the team
+  with on/off switches, roadmap progress, meeting relay, activity), Team setup tab (lead, hierarchy distance, fix rounds,
+  meetings, members' supervisor, provider order and memory, live hierarchy tree and call count), Runs tab.
+- Fixed B90: outputs open in a side reader that the 2-second refresh never touches.
+- Fixed B92: the studio runs as its own process; closing the dashboard no longer kills a night shift. Stop finishes the
+  current step first; Force stop ends it at once. The dashboard closes when its window closes.
+- Fixed B93: the lost-connection banner only shows after three missed refreshes and clears itself.
+- Recorded B91 (the launcher's bracket bug, fixed on the user's PC; the launcher is outside the repo).
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/team_defaults.py` | A | Shared team roles, defaults, saved setup and validation |
+| `tools/studio/nightshift_studio.py` | M | Hierarchy, meetings, memory, fix rounds, run state, stop, branch return |
+| `tools/studio/studio_dashboard.py` | M | New dashboard: Live, Team setup, Runs; independent studio process |
+| `docs/BUGS.md` | M | B90 to B93 |
+| `DEVELOPMENT.md` | M | File map rows for the studio files |
+| `project.godot` | M | Version 0.59.12 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.12 |
+| `README.md` | M | Title shows v0.59.12 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the three studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shifts (default setup, changed setup, stop request): all prompts filled, expected steps, relay and
+  notes delivered, memory files written.
+- Dashboard API: state, config save, reporting-circle refusal, lead-off refusal, toggle, orders, output, path refusal,
+  stop flag, start with a crashing studio (shown as failed), quit.
+- Headless Chrome: page renders with no script errors; an opened output stays open through three refreshes; Team setup
+  shows the hierarchy and refuses a circle; closing the window closes the dashboard.
+- Project checks and bug register: see CI.
+- Not done: live model calls, Godot run, the dashboard on Windows.
+
+### Open decisions
+- Default meetings are round tables with every member, which makes a night shift up to 37 calls. Check-in meetings or
+  fewer attendees cut that; the Team setup tab shows the count.
+- show_run.py and studio_app.py (older viewers) still expect the old fixed file names.
+
+
+## 0.59.11 - 2026-11-29 - Night Shift dashboard: diagnostics for the server stopping
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.10 (PR #110)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The app window opened on the user's PC, but the server stopped a few seconds later without a logged reason.
+
+### Added / Changed / Fixed / Removed
+- The dashboard writes a heartbeat line to `dashboard_log.txt` every 10 seconds: when the page was last seen, and whether a night shift runs.
+- The dashboard logs how the server loop ended, and logs the process exit, so a stop leaves a reason in the log.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_dashboard.py` | M | Heartbeat and exit logging |
+| `project.godot` | M | Version 0.59.11 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.11 |
+| `README.md` | M | Title shows v0.59.11 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/studio_dashboard.py`: OK.
+- Project checks: see CI.
+
+### Open decisions
+- The cause of the server stopping is not yet known. The heartbeat is meant to show when it stops.
+
+
 ## 0.59.10 - 2026-11-29 - Night Shift dashboard: Chrome first, stays open
 
 - Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
