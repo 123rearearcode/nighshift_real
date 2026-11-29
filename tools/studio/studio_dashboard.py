@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -83,6 +84,8 @@ STAGE_OVERRIDES = {"programmer": ("anthropic", "PROGRAMMER_ANTHROPIC_MODEL", "an
 
 SERVER = None
 LOG_FILE = STUDIO_DIR / "dashboard_log.txt"
+LAST_SEEN = None           # time of the last request from the page (it polls every 2 seconds)
+PAGE_GONE_SECONDS = 45     # no page for this long, and no night shift running, means the window is closed
 
 
 def say(message):
@@ -111,19 +114,20 @@ def find_app_browser():
     roots = [os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
              os.environ.get("ProgramFiles", r"C:\Program Files"),
              os.environ.get("LOCALAPPDATA", "")]
-    installs = [r"Microsoft\Edge\Application", r"Google\Chrome\Application"]
+    # Chrome first, as the preferred window; Edge is the fallback (it ships with Windows)
+    installs = [r"Google\Chrome\Application", r"Microsoft\Edge\Application"]
     for install in installs:
         for root in roots:
             if not root:
                 continue
             folder = Path(root, install)
-            direct = folder / ("msedge.exe" if "Edge" in install else "chrome.exe")
+            direct = folder / ("chrome.exe" if "Chrome" in install else "msedge.exe")
             if direct.exists():
                 return str(direct)
             # Edge and Chrome sometimes keep the exe in a version subfolder
             for match in sorted(folder.glob("*/" + direct.name), reverse=True) if folder.exists() else []:
                 return str(match)
-    for name in ("msedge.exe", "chrome.exe"):
+    for name in ("chrome.exe", "msedge.exe"):
         found = shutil.which(name)
         if found:
             return found
@@ -388,6 +392,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/":
             self._send(200, PAGE, "text/html; charset=utf-8")
         elif url.path == "/api/state":
+            global LAST_SEEN
+            LAST_SEEN = time.time()
             self._json(build_state())
         elif url.path == "/api/output":
             query = parse_qs(url.query)
@@ -679,6 +685,24 @@ setInterval(poll, 2000);
 """
 
 
+def watch_page():
+    """Stop the dashboard once the window has been closed, but never while a night shift is running."""
+    started = time.time()
+    while True:
+        time.sleep(5)
+        if STUDIO.running():
+            continue
+        if LAST_SEEN is None:
+            if time.time() - started > 60:
+                say("The dashboard page never connected. Stopping the dashboard.")
+                shutdown_dashboard()
+                return
+        elif time.time() - LAST_SEEN > PAGE_GONE_SECONDS:
+            say("The dashboard window was closed. Stopping the dashboard.")
+            shutdown_dashboard()
+            return
+
+
 def main():
     global SERVER
     try:
@@ -694,13 +718,12 @@ def main():
     if browser:
         # a separate profile folder keeps this a new window, not a tab in an open browser
         profile = STUDIO_DIR / "dashboard_profile"
-        window = subprocess.Popen([browser, f"--app={url}", "--window-size=1280,860",
-                                   f"--user-data-dir={profile}", "--no-first-run"])
-        # closing the window ends the dashboard (and any night shift it started)
-        threading.Thread(target=lambda: (window.wait(), shutdown_dashboard()), daemon=True).start()
+        subprocess.Popen([browser, f"--app={url}", "--window-size=1280,860",
+                          f"--user-data-dir={profile}", "--no-first-run"])
     else:
-        say("Edge or Chrome not found. Opening the dashboard in your default browser.")
+        say("Chrome and Edge not found. Opening the dashboard in your default browser.")
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    threading.Thread(target=watch_page, daemon=True).start()
 
     try:
         SERVER.serve_forever()
