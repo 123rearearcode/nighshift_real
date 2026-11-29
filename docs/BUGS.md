@@ -124,6 +124,7 @@ not a structural review or a fix. Full current-state evidence: [REVIEW_CONSOLIDA
 | B86 | Verified | Low | Dialogue / Intake | Mara's rewritten complaint no longer said "overheats", the word the intake slip check (and the player's first clue) uses | 0.59.2 | Automated: First customer suite, GitHub Actions run 46160895420 (commit 44d90e0, 45 suites / 2,761 checks, 0 failures) |
 | B87 | Verified | Low | Counter presentation / Test harness | a customer's slide-in drifted the portrait's width (240.0001) and was read mid-slide by the counter art suite; a second customer arriving mid-slide could also fight the first slide's tween | 0.59.2 | Automated: Counter art suite, GitHub Actions run 46160895420 (commit 44d90e0, 45 suites / 2,761 checks, 0 failures) |
 | B88 | Verified | Low | Counter presentation | while a customer slid in, the portrait's width still read back a hair over 240 px at a fractional x, so the First customer suite's exact 2x check failed when it happened to look mid-slide | 0.59.3 | Automated: First customer suite, GitHub Actions run 46198401378 (commit 8e2a1b6, 45 suites / 2,761 checks, 0 failures) |
+| B89 | Open | Low | Performance tooling | `tools/profile_bench.gd` silently measures Mara's laptop (case off the table) instead of the tower since 0.59.1, and its two "clamped" scenarios run unclamped since 0.58.4, so its numbers are not comparable with earlier reviews | — | Measured: scheduled performance review 2026-11-29 (Godot 4.7.2 headless, scratch probe); see details |
 
 ## Known limitations and design debt (not closed bugs)
 
@@ -1227,3 +1228,15 @@ then-current design wording do not override the current status, D150 or the late
 - Reproduction: main `a9b7eb0`, run tools/test_first_customer.gd until the check lands mid-slide.
 - Expected / actual: exactly 240 x 344 / 240.0000x x 344.
 - Regression / evidence: the slide moves by whole pixels (`roundf`), as pixel art should, so x + width is exact at every step. Automated: GitHub Actions run 46198401378 (commit 8e2a1b6, 45 suites / 2,761 checks, 0 failures).
+
+### B89 — The bench profiler measures a laptop, and its "clamped" scenarios no longer clamp
+
+- Found: 0.59.10, scheduled Code checker performance review of main `6ca7278` against `df5c03f`, 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), performance reviewer; measured in Godot 4.7.2.stable headless
+- Fixed in: — (open; the profiler belongs to Claude's engineering work, not the checker)
+- Root cause: 0.59.1 (D185) made `GameState.new_game()` give the first story customer's laptop (`_customer_job()` → `Laptop.make`) unless `desktop_first_ticket` is set, and `desktop_first_ticket` is set only by `_running_a_test_suite()` (`scripts/state/game_state.gd` line 153), which matches test-suite main scripts (tools/test_ files). `tools/profile_bench.gd` is not a `test_*` script, so every scenario after `gs.new_game(false)` runs on the laptop (6 zones, 34 dust bundles, `case_state` `off_table`, `case_cover` present) instead of the tower (9 zones, 85 bundles, open). Separately, 0.58.4 set `ToolRig.CLAMP_ENABLED = false`, so `release_hose(clamp_position)` no longer clamps and `clean_idle_clamped` / `paste_idle_clamped` print `clamp_engaged=false`.
+- Reproduction: on main `6ca7278`, run `godot --headless --script res://tools/profile_bench.gd` and compare with `df5c03f` back to back: every row is lower on new (8/8 pairs; `vacuum_moving/physics` median 3.66 → 2.15 ms, `save/full_dirty_pc` 2.98 → 1.60 ms), and `clamp_engaged=false`. A scratch copy that sets `gs.desktop_first_ticket = true` after `use_test_save` brings the rows back in line with the old commit.
+- Expected / actual: the profiler measures the same tower bench as earlier reviews (or labels a laptop case as such) / it measures a smaller laptop under the old names, which looks like a large speed-up.
+- Impact: no player-visible effect; it makes performance comparisons mislead. Game code is not affected.
+- Fix direction (for the owner): set `gs.desktop_first_ticket = true` in `profile_bench.gd` before `new_game` (or add separately named laptop scenarios), and rename or replace the two clamped scenarios. Optionally let `_running_a_test_suite()` also match the profiler scripts (tools/profile_ files) (hot file; coordinate first).
+- Regression / evidence: none yet; the profiler could print the job's `layout` and dust bundle count with its results, so a workload change is visible in the output.

@@ -37,6 +37,23 @@ the integrating contributor turns them into a numbered entry at merge time.
 
 ## Unreleased
 
+### Scheduled performance review — 2026-11-29 (documentation only)
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), performance reviewer, in a Claude Code cloud session.
+- Based on: main 0.59.10 (6ca7278). Compared against main 0.57.8 (df5c03f). The integrator assigns the version.
+- Added: a dated section under "Scheduled performance reviews" in `docs/PERFORMANCE.md`, and **B89** (Low,
+  Performance tooling) in `docs/BUGS.md`: since 0.59.1 `tools/profile_bench.gd` measures Mara's laptop instead of
+  the tower, and since 0.58.4 its "clamped" scenarios run unclamped, so its raw numbers look like a large speed-up.
+  Compared like for like (tower, via a scratch fixture flag), there is no reproducible runtime regression;
+  `paste_flow/physics` and salvage at 50/100 bodies are watch items within noise. The new cable box costs about
+  0.35 ms per frame while open (scratch probe). Ranked proposals: fix B89 first, then let the cable box sleep at
+  rest; none are implemented.
+- Files changed: docs/PERFORMANCE.md (M), docs/BUGS.md (M), CHANGELOG.md (M).
+- Execution: Godot 4.7.2.stable.official headless was run by the checker: committed `profile_bench` 8× and
+  `profile_salvage_physics` 4× per commit, 4 A/A `profile_bench` runs, a scratch tower `profile_bench` 8× per commit,
+  a scratch job-state probe and 3 scratch cable-box step probes (none committed). No game code, test, tool or CI change.
+- Next action: Claude fixes B89 in `tools/profile_bench.gd`; the cable box owner may take proposal 2.
+
 ### Scheduled change review — 2026-11-28 (documentation only)
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), in a Claude Code cloud session.
