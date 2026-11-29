@@ -142,6 +142,36 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.11 - 2026-11-29 - Night Shift dashboard: diagnostics for the server stopping
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.10 (PR #110)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The app window opened on the user's PC, but the server stopped a few seconds later without a logged reason.
+
+### Added / Changed / Fixed / Removed
+- The dashboard writes a heartbeat line to `dashboard_log.txt` every 10 seconds: when the page was last seen, and whether a night shift runs.
+- The dashboard logs how the server loop ended, and logs the process exit, so a stop leaves a reason in the log.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_dashboard.py` | M | Heartbeat and exit logging |
+| `project.godot` | M | Version 0.59.11 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.11 |
+| `README.md` | M | Title shows v0.59.11 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/studio_dashboard.py`: OK.
+- Project checks: see CI.
+
+### Open decisions
+- The cause of the server stopping is not yet known. The heartbeat is meant to show when it stops.
+
+
 ## 0.59.10 - 2026-11-29 - Night Shift dashboard: Chrome first, stays open
 
 - Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
