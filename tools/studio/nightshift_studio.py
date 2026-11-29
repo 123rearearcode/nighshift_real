@@ -43,16 +43,10 @@ KEYS = {
     "gemini": os.getenv("GEMINI_API_KEY", "").strip(),
     "openai": os.getenv("OPENAI_API_KEY", "").strip(),
     "anthropic": os.getenv("ANTHROPIC_API_KEY", "").strip(),
+    "mistral": os.getenv("MISTRAL_API_KEY", "").strip(),   # needs: pip install "crewai[litellm]"
 }
 
-MODELS = {
-    "gemini": os.getenv("GEMINI_MODEL", "gemini/gemini-3.8-flash"),
-    "openai": os.getenv("OPENAI_MODEL", "openai/gpt-5.6-terra"),
-    "anthropic": os.getenv("ANTHROPIC_MODEL", "anthropic/claude-opus-5-5"),
-}
-
-RETRIES_PER_PROVIDER = 2
-RETRY_DELAY_SECONDS = 20
+# Models, retries and the wait between them are set in the dashboard (team_defaults.py holds the defaults).
 NON_RETRYABLE_MARKERS = ("404", "401", "NOT_FOUND", "UNAUTHENTICATED", "PERMISSION_DENIED")
 
 # ---------------------------------------------------------------------------
@@ -68,63 +62,7 @@ MEMORY_DIR = STUDIO_DIR / "studio_memory"             # long memory across runs 
 STOP_FLAG = STUDIO_DIR / "stop_requested.flag"        # the dashboard's Stop button creates it
 STUDIO_INBOX = STUDIO_DIR / "daily_directives.txt"    # the dashboard's order box writes it
 
-# The programmer uses a lighter Claude model; the boss uses the main Claude model (ANTHROPIC_MODEL).
-STAGE_MODELS = {
-    "programmer": {"anthropic": os.getenv("PROGRAMMER_ANTHROPIC_MODEL", "anthropic/claude-sonnet-5-5")},
-}
-
-ROLES = {
-    "reviewer": {
-        "role": "Boss",
-        "goal": "Pick the one task the team works on tonight, and at the end review everything against the brief, the roadmap and AGENTS.md.",
-        "backstory": "You are the strict boss of the studio. You follow AGENTS.md and the roadmap, never start work reserved for another agent, and judge by what is really in the files.",
-    },
-    "manager": {
-        "role": "Team Manager",
-        "goal": "Turn the boss's brief into a work plan: what each team member must do and hand over, and who reports to whom.",
-        "backstory": "You run how the team works as a whole. You keep everyone on the one task and make the hand-overs clear.",
-    },
-    "visionary": {
-        "role": "Visionary",
-        "goal": "Think ahead with bold, outside-the-box ideas for art and gameplay, host the team meetings, and relay what matters.",
-        "backstory": "You are the most general thinker and have the longest memory of the team. You offer ideas as options and never decide them for the team.",
-    },
-    "designer": {
-        "role": "Gameplay Designer & Balancer",
-        "goal": "Add the timings, values and checks the chosen roadmap task needs, without inventing new mechanics.",
-        "backstory": "You are a careful designer. Design choices the roadmap or the user has not decided become questions, not decisions.",
-    },
-    "art_director": {
-        "role": "Art Bot",
-        "goal": "Write the art plan for the chosen task: what to draw or change and the visual rules each piece follows.",
-        "backstory": "You are a pixel-art director who follows the project's art direction and never edits the art folder.",
-    },
-    "art_polish": {
-        "role": "Art Polish & Coherence Manager",
-        "goal": "Check the art plan against the art direction and fix any clash in style, palette or naming.",
-        "backstory": "You keep the whole game looking like one game. You judge by reading the files, not by memory.",
-    },
-    "programmer": {
-        "role": "Programmer",
-        "goal": "Implement the refined brief in Godot 4.7.2 GDScript, following the output format exactly, and fix the bugs the archivist reports.",
-        "backstory": "You are an elite engineer working in an existing project. You read the files you touch first, keep changes small, and never claim code was run.",
-    },
-    "bug_checker": {
-        "role": "Bug Checker",
-        "goal": "Find real bugs in the programmer's output and report each with its file and line.",
-        "backstory": "You are a sharp tester. You report only bugs you can point to in the code.",
-    },
-    "performance": {
-        "role": "Performance Tester",
-        "goal": "Judge the runtime cost of the programmer's output and rank the risks.",
-        "backstory": "You know Godot costs: per-frame work, allocations, node counts and scene loads. You name only costs you can see in the code.",
-    },
-    "archivist": {
-        "role": "Archivist & Antiquarian",
-        "goal": "Collect every bug finding, old and new, into a clear report for the programmer, and keep a plain record of each run.",
-        "backstory": "You keep the team's records and its bug list. You write plainly and never repeat the full code.",
-    },
-}
+# Each member's instructions and models come from team_defaults.py plus the dashboard's edits.
 
 # Paths the studio may write. Anything else is refused.
 ALLOWED_ROOTS = ("scripts/", "scenes/", "docs/", "tools/")
@@ -279,6 +217,10 @@ class StopRequested(Exception):
     pass
 
 
+class BudgetReached(Exception):
+    pass
+
+
 def log(message):
     line = f"[{time.strftime('%H:%M:%S')}] {message}"
     print(line, flush=True)
@@ -298,6 +240,8 @@ class RunState:
             "started": time.time(), "alive_at": time.time(), "message": "",
             "planned_steps": planned, "steps": [], "relay": "", "notes": {},
             "task": "", "team": team, "settings": settings,
+            "spent_usd": 0.0, "spent_tokens": 0, "spent_by_role": {}, "unpriced_models": [],
+            "budget_usd": settings["run_budget_usd"], "budget_tokens": settings["run_budget_tokens"],
         }
         self.write()
 
@@ -321,8 +265,17 @@ class RunState:
         self.write()
         return step
 
-    def finish_step(self, step, status, provider="", file=""):
+    def finish_step(self, step, status, provider="", file="", usage=None):
         step.update(status=status, provider=provider, file=file, ended=time.time())
+        if usage:
+            step.update(tokens_in=usage["in"], tokens_out=usage["out"], cost=usage["cost"])
+            self.data["spent_tokens"] += usage["in"] + usage["out"]
+            self.data["spent_usd"] = round(self.data["spent_usd"] + (usage["cost"] or 0.0), 6)
+            mine = self.data["spent_by_role"].setdefault(step["role"], {"usd": 0.0, "tokens": 0})
+            mine["tokens"] += usage["in"] + usage["out"]
+            mine["usd"] = round(mine["usd"] + (usage["cost"] or 0.0), 6)
+            if usage["cost"] is None and usage["model"] not in self.data["unpriced_models"]:
+                self.data["unpriced_models"].append(usage["model"])
         self.write()
 
     def set(self, **values):
@@ -345,6 +298,26 @@ def check_stop():
         raise StopRequested()
 
 
+def check_run_budget():
+    """Stop before the next step once the night shift has spent its budget (set at Start)."""
+    data = STATE.data
+    if data["budget_usd"] and data["spent_usd"] >= data["budget_usd"]:
+        raise BudgetReached(f"Budget reached: ${data['spent_usd']:.2f} of ${data['budget_usd']:.2f} spent.")
+    if data["budget_tokens"] and data["spent_tokens"] >= data["budget_tokens"]:
+        raise BudgetReached(f"Token budget reached: {data['spent_tokens']:,} of {data['budget_tokens']:,} tokens used.")
+
+
+def member_over_budget(role):
+    """A short reason if this member has used up its own budget for this night shift, else ''."""
+    team, _ = team_now()
+    spent = STATE.data["spent_by_role"].get(role, {"usd": 0.0, "tokens": 0})
+    if team[role]["budget_usd"] and spent["usd"] >= team[role]["budget_usd"]:
+        return f"${spent['usd']:.2f} of ${team[role]['budget_usd']:.2f}"
+    if team[role]["budget_tokens"] and spent["tokens"] >= team[role]["budget_tokens"]:
+        return f"{spent['tokens']:,} of {team[role]['budget_tokens']:,} tokens"
+    return ""
+
+
 def team_now():
     return td.load_config(CONFIG_PATH)
 
@@ -355,28 +328,46 @@ def role_enabled(stage):
     return team[stage]["enabled"]
 
 
-def get_llm(provider, model=None):
-    model = model or MODELS[provider]
+def get_llm(provider, model):
+    """The LLM for a provider and model, None if there is no key. Raises if the provider cannot load."""
     if (provider, model) not in _llm_cache:
-        key = KEYS[provider]
+        key = KEYS.get(provider, "")
         _llm_cache[(provider, model)] = LLM(model=model, api_key=key) if key else None
     return _llm_cache[(provider, model)]
 
 
+def usage_of(result, settings, model):
+    """Tokens and dollars of one finished call, from CrewAI's token count."""
+    metrics = getattr(result, "token_usage", None)
+    tokens_in = int(getattr(metrics, "prompt_tokens", 0) or 0)
+    tokens_out = int(getattr(metrics, "completion_tokens", 0) or 0)
+    if not tokens_in and not tokens_out:
+        tokens_in = int(getattr(metrics, "total_tokens", 0) or 0)
+    return {"in": tokens_in, "out": tokens_out, "model": model,
+            "cost": td.cost_of(settings, model, tokens_in, tokens_out)}
+
+
 def run_stage(stage, description, expected_output, inputs):
     """Run one call for a role. Try its ranked providers in order; the next one takes over if one fails.
-    Returns (text, "provider (model)")."""
-    role = ROLES[stage]
-    team, _ = team_now()
+    Returns (text, "provider (model)", usage)."""
+    team, settings = team_now()   # read before every call: dashboard changes apply from the next step
+    role = td.role_prompt(team, stage)
+    retries, delay = settings["retries"], settings["retry_delay"]
     failures = []
     for provider in team[stage]["providers"]:
-        model = STAGE_MODELS.get(stage, {}).get(provider, MODELS[provider])
-        llm = get_llm(provider, model)
+        model = td.resolve_model(team, settings, stage, provider, os.environ)
+        try:
+            llm = get_llm(provider, model)
+        except Exception as exc:
+            hint = ' Run "Set up Mistral.bat" to install it.' if provider == "mistral" else ""
+            failures.append(f"{provider}: could not load ({exc}).{hint}")
+            log(f"{stage}: {provider} skipped, it could not load: {str(exc)[:150]}.{hint}")
+            continue
         if llm is None:
             failures.append(f"{provider}: no API key set")
             log(f"{stage}: {provider} skipped, no API key")
             continue
-        for attempt in range(1, RETRIES_PER_PROVIDER + 1):
+        for attempt in range(1, retries + 1):
             check_stop()
             try:
                 log(f"{stage}: trying {provider} ({model}), attempt {attempt}")
@@ -390,8 +381,10 @@ def run_stage(stage, description, expected_output, inputs):
                     raise RuntimeError("empty response")
                 used = f"{provider} ({model})"
                 PROVIDER_USED[stage] = used
-                log(f"{stage}: done via {provider}")
-                return text, used
+                usage = usage_of(result, settings, model)
+                cost = "unknown cost" if usage["cost"] is None else f"${usage['cost']:.4f}"
+                log(f"{stage}: done via {provider} ({usage['in'] + usage['out']} tokens, {cost})")
+                return text, used, usage
             except StopRequested:
                 raise
             except Exception as exc:
@@ -400,8 +393,8 @@ def run_stage(stage, description, expected_output, inputs):
                 log(f"{stage}: {provider} failed: {message[:200]}")
                 if any(marker in message for marker in NON_RETRYABLE_MARKERS):
                     break
-                if attempt < RETRIES_PER_PROVIDER:
-                    time.sleep(RETRY_DELAY_SECONDS)
+                if attempt < retries:
+                    time.sleep(delay)
     raise RuntimeError(f"All providers failed for '{stage}':\n" + "\n".join(failures))
 
 
@@ -433,11 +426,11 @@ def newest_changelog_entry():
     return text[match.start():end].strip()
 
 
-def build_context():
+def build_context(handoff_chars=40000):
     return "\n\n".join([
         "=== AGENTS.md (project rules) ===\n" + read_project("AGENTS.md"),
         "=== STABILISATION.md (current milestone) ===\n" + read_project("STABILISATION.md"),
-        "=== HANDOFF.md (first 40000 characters) ===\n" + read_project("HANDOFF.md", 40000),
+        f"=== HANDOFF.md (first {handoff_chars} characters) ===\n" + read_project("HANDOFF.md", handoff_chars),
         "=== docs/roadmap.json (the plan) ===\n" + read_project("docs/roadmap.json"),
         "=== Newest CHANGELOG entry ===\n" + newest_changelog_entry(),
         f"=== Current version: {current_version()} ===",
@@ -578,10 +571,12 @@ def publish(title, body, signature):
 
 
 def print_key_diagnostic():
+    team, settings = team_now()
     print("\n=== KEY DIAGNOSTIC ===")
     for provider, key in KEYS.items():
         if key:
-            print(f"{provider:<10}: starts '{key[:6]}', length {len(key)}, model {MODELS[provider]}")
+            print(f"{provider:<10}: starts '{key[:6]}', length {len(key)}, default model "
+                  f"{td.resolve_model(team, settings, 'reviewer', provider, os.environ)}")
         else:
             print(f"{provider:<10}: NOT FOUND (provider will be skipped)")
     print("======================\n")
@@ -693,16 +688,24 @@ class Shift:
     def step(self, role, kind, title, description, expected, inputs, critical=False):
         """Run one step for a role. Returns its text, or None if the role is off or (non-critical) failed."""
         check_stop()
+        check_run_budget()
         record = STATE.add_step(role, kind, title)
         if not role_enabled(role):
             log(f"{role}: switched off in the dashboard, skipped ({title})")
             STATE.finish_step(record, "skipped")
             return None
+        over = member_over_budget(role)
+        if over:
+            log(f"{role}: its budget is used up ({over}), skipped ({title})")
+            STATE.finish_step(record, "skipped")
+            if critical:
+                raise BudgetReached(f"The {title_of(role)}'s budget is used up ({over}) and the night shift cannot go on without it.")
+            return None
         inputs = dict(inputs, context=self.context, team_notes=self.team_notes(role))
         description += ("\n\nYOUR PLACE IN THE TEAM, WHAT THEY SENT YOU, AND YOUR MEMORY:\n{team_notes}"
                         "\n\nPROJECT CONTEXT:\n{context}")
         try:
-            text, used = run_stage(role, description, expected, inputs)
+            text, used, usage = run_stage(role, description, expected, inputs)
         except StopRequested:
             STATE.finish_step(record, "stopped")
             raise
@@ -714,7 +717,7 @@ class Shift:
             return None
         name = f"{record['n']:02d}_{kind}.md"
         (self.run_dir / name).write_text(text, encoding="utf-8")
-        STATE.finish_step(record, "done", used, name)
+        STATE.finish_step(record, "done", used, name, usage)
         self.latest[role] = text
         self.history.append((role, title, text))
         return text
@@ -753,8 +756,9 @@ class Shift:
                     description=("You are in a team meeting ({label}). The {host_title} asks you: {question}\n\nAnswer in "
                                  "a few sentences from your own role and work. Say what you need from others, if anything."
                                  "\n\nYOUR WORK SO FAR THIS RUN:\n{own_work}"),
-                    expected="A short answer, at most 120 words.",
+                    expected="A short answer, at most {answer_words} words.",
                     inputs={"label": label, "host_title": title_of(host), "question": questions[key],
+                            "answer_words": str(self.settings["answer_words"]),
                             "own_work": clip(self.latest.get(key, "(you have not worked yet in this run)"), 4000)})
                 if answer:
                     answers.append(f"{title_of(key)} was asked: {questions[key]}\nAnswer: {answer}")
@@ -762,10 +766,11 @@ class Shift:
         relay = self.step(
             host, f"meeting{n}_relay", f"Meeting {n} ({label}): {title_of(host)} relays to the team",
             description=("You hosted a team meeting ({label}). Relay what matters. First write the word RELAY, then at "
-                         "most ten short bullets everyone must know. Then, only where one member needs something "
+                         "most {bullets} short bullets everyone must know. Then, only where one member needs something "
                          "specific, one line per member: TO role_key: note. Valid role keys: {keys}.\n\nMEETING:\n{transcript}"),
-            expected="RELAY with up to ten bullets, then optional TO role_key: note lines.",
-            inputs={"label": label, "keys": ", ".join(td.ROLE_ORDER), "transcript": transcript})
+            expected="RELAY with up to {bullets} bullets, then optional TO role_key: note lines.",
+            inputs={"label": label, "keys": ", ".join(td.ROLE_ORDER), "transcript": transcript,
+                    "bullets": str(self.settings["relay_bullets"])})
         self.mark = len(self.history)
         if not relay:
             return
@@ -811,6 +816,9 @@ def main():
     except StopRequested:
         log("Stopped from the dashboard. The finished steps are in the run folder.")
         STATE.set(status="stopped", message="Stopped from the dashboard.")
+    except BudgetReached as exc:
+        log(f"{exc} The night shift stopped; the finished steps are in the run folder.")
+        STATE.set(status="budget", message=str(exc))
     except Exception as exc:
         log(f"The night shift failed: {str(exc)[:500]}")
         STATE.set(status="failed", message=str(exc)[:2000])
@@ -820,7 +828,7 @@ def main():
 def night_shift(run_dir, team, settings):
     today = datetime.now().strftime("%Y-%m-%d")
     directive = read_directive()
-    context = build_context()
+    context = build_context(settings["handoff_chars"])
     current = current_version()
     log(f"Project version {current}. Starting the Night Shift. Run folder: {run_dir}")
     log("Team: " + "; ".join(
@@ -975,6 +983,9 @@ def night_shift(run_dir, team, settings):
     # ---- Apply the work, if there is any and it follows the rules ----
     file_blocks = FILE_RE.findall(code_output)
     entry_match = CHANGELOG_RE.search(code_output)
+    if file_blocks and not team_now()[1]["open_pr"]:
+        log("Publishing is switched off in the dashboard: the change stays in the run folder, nothing was applied.")
+        return
     if not file_blocks:
         log("The programmer produced no file changes. Nothing to publish. See the run folder.")
         return
