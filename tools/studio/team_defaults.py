@@ -109,18 +109,39 @@ DEFAULT_TEAM = {
     "archivist":    {"providers": ["anthropic", "gemini", "openai", "mistral"], "reports_to": "reviewer",     "memory_runs": 10},
 }
 
+# Where a member you create works in the night shift.
+PHASES = {
+    "planning": "Planning: after the art polish, before the planning meetings",
+    "checks": "Checks: beside the bug checker; its findings go into the archivist's bug report",
+    "review": "Review: just before the boss reviews; the boss reads its report",
+}
+# When a meeting can be held.
+MEETING_WHEN = {
+    "start": "After the boss picks the task",
+    "after_planning": "After planning",
+    "after_build": "After the build and fix rounds",
+    "before_review": "Just before the boss reviews",
+    "end": "At the end, after the boss's report",
+}
+MEETING_STYLES = {
+    "round_table": "Round table: the host asks each attendee, they answer, the recorder writes minutes, then they reconvene",
+    "check_in": "Quick check-in: the recorder (or host) reads the work so far and writes the minutes (one call)",
+}
+CUSTOM_RE = re.compile(r"^custom_[a-z0-9_]{1,30}$")
+MAX_CUSTOM, MAX_MEETINGS = 12, 8
+
+DEFAULT_MEETINGS = [
+    {"name": "Planning meeting", "when": "after_planning", "host": "visionary", "recorder": "archivist",
+     "attendees": [], "style": "round_table", "reconvene": 1, "agenda": "", "enabled": True},
+    {"name": "Build review", "when": "after_build", "host": "visionary", "recorder": "archivist",
+     "attendees": [], "style": "round_table", "reconvene": 1, "agenda": "", "enabled": True},
+]
+
 DEFAULT_SETTINGS = {
     "lead": "reviewer",      # who picks the task
     "report_reach": 1,       # how many levels up a finished report travels: 1 = direct supervisor only, 9 = everyone above
     "fix_rounds": 1,         # archivist -> programmer bug-fix rounds after the first build (0 to 3)
-    "meetings": {
-        "host": "visionary",
-        "style": "round_table",   # round_table: host asks each attendee a question, they answer, host relays
-                                  # check_in: host reads the work so far and relays (one call, cheaper)
-        "after_planning": True,
-        "after_build": True,
-        "attendees": [],          # empty = every switched-on role except the host
-    },
+    "meetings": DEFAULT_MEETINGS,
     "models": {"anthropic": "", "openai": "", "gemini": "", "mistral": ""},  # blank = the .env setting, then the built-in id
     "prices": {},             # model id -> [input $, output $] per million tokens; missing = DEFAULT_PRICES
     "run_budget_usd": 0.0,    # stop a night shift once it has spent this much (0 = no limit)
@@ -130,13 +151,13 @@ DEFAULT_SETTINGS = {
     "open_pr": True,          # apply the change and open a draft PR; off = keep the change in the run folder only
     "handoff_chars": 40000,   # how much of HANDOFF.md every member reads
     "answer_words": 120,      # longest meeting answer
-    "relay_bullets": 10,      # most bullets in a meeting relay
+    "relay_bullets": 10,      # most conclusions per member in the minutes
     "refresh_seconds": 2,     # how often the dashboard refreshes
 }
 
 LIMITS = {"report_reach": (1, 9), "fix_rounds": (0, 3), "memory_runs": (0, 50), "retries": (1, 5),
           "retry_delay": (0, 300), "handoff_chars": (2000, 200000), "answer_words": (30, 500),
-          "relay_bullets": (3, 30), "refresh_seconds": (1, 30)}
+          "relay_bullets": (3, 30), "refresh_seconds": (1, 30), "reconvene": (0, 2)}
 NUMBER_SETTINGS = ("retries", "retry_delay", "handoff_chars", "answer_words", "relay_bullets", "refresh_seconds")
 
 
@@ -167,12 +188,14 @@ def resolve_model(team, settings, role, provider, env):
 
 def role_prompt(team, role):
     """The member's role name, goal and backstory, with the dashboard's edits and standing orders."""
-    base = ROLE_PROMPTS[role]
+    base = ROLE_PROMPTS.get(role, {"role": team[role]["title"],
+                                   "goal": team[role].get("task") or "Do your part of tonight's task.",
+                                   "backstory": f"You are the team's {team[role]['title']}. {team[role].get('does', '')}".strip()})
     goal = team[role].get("goal") or base["goal"]
     backstory = team[role].get("backstory") or base["backstory"]
     if team[role].get("orders"):
         backstory += "\n\nStanding orders from the user: " + team[role]["orders"]
-    return {"role": base["role"], "goal": goal, "backstory": backstory}
+    return {"role": team[role].get("role_name") or base["role"], "goal": goal, "backstory": backstory}
 
 
 def _clamp(value, low, high, fallback):
@@ -226,63 +249,153 @@ def _has_loop(team, key):
     return False
 
 
+def order(team):
+    """Built-in members in run order, then the members the user created."""
+    return [k for k in ROLE_ORDER if k in team] + [k for k in team if k not in ROLE_ORDER]
+
+
+def title(team, key):
+    return team[key]["title"] if key in team else key
+
+
+def meeting_attendees(team, meeting):
+    """Who answers in a meeting: the chosen attendees (or everyone switched on), minus the host and the recorder."""
+    chosen = meeting["attendees"] or order(team)
+    return [a for a in chosen if a in team and team[a]["enabled"] and a not in (meeting["host"], meeting["recorder"])]
+
+
+def meeting_calls(team, meeting):
+    if not meeting["enabled"]:
+        return 0
+    if meeting["style"] == "check_in":
+        return 1
+    attendees = len(meeting_attendees(team, meeting))
+    return 1 + attendees + 1 + meeting["reconvene"] * (attendees + 1)
+
+
+def custom_in(team, phase):
+    return [k for k in order(team) if team[k]["custom"] and team[k]["phase"] == phase]
+
+
+def plan_count(team, settings):
+    """The most steps a night shift can take with this setup (fix rounds may end early). Shared by studio and dashboard."""
+    meet = lambda when: sum(meeting_calls(team, m) for m in settings["meetings"] if m["when"] == when)
+    count = 1 + meet("start") + (0 if settings["lead"] == "manager" else 1) + 4 + len(custom_in(team, "planning"))
+    count += meet("after_planning")
+    count += 4 + len(custom_in(team, "checks")) + 3 * settings["fix_rounds"] + meet("after_build")
+    count += len(custom_in(team, "review")) + meet("before_review") + 3 + meet("end")  # review, record, boss report
+    return count
+
+
+def _base_role(key):
+    if key in DEFAULT_TEAM:
+        role = copy.deepcopy(DEFAULT_TEAM[key])
+        info = dict(title=ROLE_INFO[key]["title"], does=ROLE_INFO[key]["does"], role_name=ROLE_PROMPTS[key]["role"],
+                    custom=False, phase="", task="")
+    else:
+        role = {"providers": list(PROVIDERS), "reports_to": "reviewer", "memory_runs": 3}
+        info = dict(title="New member", does="", role_name="", custom=True, phase="planning", task="")
+    role.update(info, enabled=True, models={p: "" for p in PROVIDERS}, goal="", backstory="", orders="",
+                budget_usd=0.0, budget_tokens=0)
+    return role
+
+
+def _apply(role, raw, key):
+    if isinstance(raw, bool):  # older dashboards stored only on/off
+        raw = {"enabled": raw}
+    if not isinstance(raw, dict):
+        return None
+    if "enabled" in raw:
+        role["enabled"] = bool(raw["enabled"])
+    chosen = [p for p in raw.get("providers", []) if p in PROVIDERS] if isinstance(raw.get("providers"), list) else []
+    if chosen:
+        ordered = []
+        for p in chosen + role["providers"]:
+            if p not in ordered:
+                ordered.append(p)
+        role["providers"] = ordered
+    role["memory_runs"] = _clamp(raw.get("memory_runs", role["memory_runs"]), *LIMITS["memory_runs"], role["memory_runs"])
+    models = raw.get("models", {}) if isinstance(raw.get("models"), dict) else {}
+    for provider in PROVIDERS:
+        try:
+            role["models"][provider] = clean_model(models.get(provider, ""), provider)
+        except ValueError:
+            role["models"][provider] = ""
+    role["budget_usd"] = _money(raw.get("budget_usd", 0))
+    role["budget_tokens"] = _clamp(raw.get("budget_tokens", 0), 0, 100_000_000, 0)
+    for field, limit in (("goal", TEXT_LIMIT), ("backstory", TEXT_LIMIT), ("orders", TEXT_LIMIT), ("task", TEXT_LIMIT),
+                         ("does", 300), ("title", 60), ("role_name", 80)):
+        if isinstance(raw.get(field), str) and raw[field].strip():
+            role[field] = raw[field].strip()[:limit]
+        elif isinstance(raw.get(field), str) and field in ("goal", "backstory", "orders", "task"):
+            role[field] = ""
+    if role["custom"] and raw.get("phase") in PHASES:
+        role["phase"] = raw["phase"]
+    return raw.get("reports_to", role["reports_to"]) if "reports_to" in raw else role["reports_to"]
+
+
+def _meeting(raw, team):
+    base = copy.deepcopy(DEFAULT_MEETINGS[0])
+    if not isinstance(raw, dict):
+        return base
+    if isinstance(raw.get("name"), str) and raw["name"].strip():
+        base["name"] = raw["name"].strip()[:60]
+    if raw.get("when") in MEETING_WHEN:
+        base["when"] = raw["when"]
+    if raw.get("host") in team:
+        base["host"] = raw["host"]
+    if raw.get("recorder") in team or raw.get("recorder") in ("", None):
+        base["recorder"] = raw.get("recorder") or ""
+    if isinstance(raw.get("attendees"), list):
+        base["attendees"] = [a for a in raw["attendees"] if a in team]
+    if raw.get("style") in MEETING_STYLES:
+        base["style"] = raw["style"]
+    base["reconvene"] = _clamp(raw.get("reconvene", base["reconvene"]), *LIMITS["reconvene"], base["reconvene"])
+    if isinstance(raw.get("agenda"), str):
+        base["agenda"] = raw["agenda"].strip()[:1500]
+    if "enabled" in raw:
+        base["enabled"] = bool(raw["enabled"])
+    return base
+
+
 def normalise(data):
     """Merge saved data over the defaults. Never raises; bad values fall back to defaults."""
     data = data if isinstance(data, dict) else {}
     saved_roles = data.get("roles", {}) if isinstance(data.get("roles"), dict) else {}
-    team = {}
+    team, wanted_boss = {}, {}
     for key in ROLE_ORDER:
-        role = copy.deepcopy(DEFAULT_TEAM[key])
-        role.update(enabled=True, models={p: "" for p in PROVIDERS}, goal="", backstory="", orders="",
-                    budget_usd=0.0, budget_tokens=0)
-        raw = saved_roles.get(key, {})
-        if isinstance(raw, bool):  # older dashboards stored only on/off
-            raw = {"enabled": raw}
-        if isinstance(raw, dict):
-            if "enabled" in raw:
-                role["enabled"] = bool(raw["enabled"])
-            chosen = [p for p in raw.get("providers", []) if p in PROVIDERS] if isinstance(raw.get("providers"), list) else []
-            if chosen:
-                ordered = []
-                for p in chosen + role["providers"]:
-                    if p not in ordered:
-                        ordered.append(p)
-                role["providers"] = ordered
-            if "reports_to" in raw and (raw["reports_to"] is None or raw["reports_to"] in ROLE_ORDER) and raw["reports_to"] != key:
-                role["reports_to"] = raw["reports_to"]
-            role["memory_runs"] = _clamp(raw.get("memory_runs", role["memory_runs"]), *LIMITS["memory_runs"], role["memory_runs"])
-            models = raw.get("models", {}) if isinstance(raw.get("models"), dict) else {}
-            for provider in PROVIDERS:
-                try:
-                    role["models"][provider] = clean_model(models.get(provider, ""), provider)
-                except ValueError:
-                    role["models"][provider] = ""
-            role["budget_usd"] = _money(raw.get("budget_usd", 0))
-            role["budget_tokens"] = _clamp(raw.get("budget_tokens", 0), 0, 100_000_000, 0)
-            for field in ("goal", "backstory", "orders"):
-                if isinstance(raw.get(field), str):
-                    role[field] = raw[field].strip()[:TEXT_LIMIT]
-        team[key] = role
-    for key in ROLE_ORDER:  # break any reporting loop
+        team[key] = _base_role(key)
+        wanted_boss[key] = _apply(team[key], saved_roles.get(key, {}), key) or team[key]["reports_to"]
+    for key, raw in saved_roles.items():
+        if CUSTOM_RE.match(str(key)) and isinstance(raw, dict) and raw.get("custom") and \
+                sum(1 for k in team if team[k]["custom"]) < MAX_CUSTOM:
+            team[key] = _base_role(key)
+            wanted_boss[key] = _apply(team[key], raw, key)
+    for key in team:
+        boss = wanted_boss.get(key)
+        team[key]["reports_to"] = boss if (boss in team and boss != key) else (None if boss is None else team[key]["reports_to"])
+        if team[key]["reports_to"] not in team:
+            team[key]["reports_to"] = None if key == "reviewer" else ("reviewer" if team[key]["custom"] else team[key]["reports_to"])
+    for key in team:  # break any reporting loop
         if _has_loop(team, key):
             team[key]["reports_to"] = None
 
     saved = data.get("settings", {}) if isinstance(data.get("settings"), dict) else {}
     settings = copy.deepcopy(DEFAULT_SETTINGS)
-    if saved.get("lead") in ROLE_ORDER:
+    if saved.get("lead") in team:
         settings["lead"] = saved["lead"]
     settings["report_reach"] = _clamp(saved.get("report_reach", 1), *LIMITS["report_reach"], 1)
     settings["fix_rounds"] = _clamp(saved.get("fix_rounds", 1), *LIMITS["fix_rounds"], 1)
-    meetings = saved.get("meetings", {}) if isinstance(saved.get("meetings"), dict) else {}
-    if meetings.get("host") in ROLE_ORDER:
-        settings["meetings"]["host"] = meetings["host"]
-    if meetings.get("style") in ("round_table", "check_in"):
-        settings["meetings"]["style"] = meetings["style"]
-    for flag in ("after_planning", "after_build"):
-        if flag in meetings:
-            settings["meetings"][flag] = bool(meetings[flag])
-    if isinstance(meetings.get("attendees"), list):
-        settings["meetings"]["attendees"] = [a for a in meetings["attendees"] if a in ROLE_ORDER]
+    meetings = saved.get("meetings")
+    if isinstance(meetings, list):
+        settings["meetings"] = [_meeting(m, team) for m in meetings[:MAX_MEETINGS]]
+    elif isinstance(meetings, dict):  # 0.59.12-0.59.14 kept one meeting setup: keep its host, style and attendees
+        settings["meetings"] = []
+        for default in DEFAULT_MEETINGS:
+            if meetings.get(default["when"], True):
+                settings["meetings"].append(_meeting(dict(default, host=meetings.get("host", default["host"]),
+                                                          style=meetings.get("style", default["style"]),
+                                                          attendees=meetings.get("attendees", [])), team))
     models = saved.get("models", {}) if isinstance(saved.get("models"), dict) else {}
     for provider in PROVIDERS:
         try:
@@ -306,33 +419,67 @@ def validate(payload):
     """Check a setup sent by the dashboard. Returns (team, settings) or raises ValueError with a plain message."""
     if not isinstance(payload, dict):
         raise ValueError("The setup could not be read.")
-    roles = payload.get("roles", {})
-    for key, raw in (roles.items() if isinstance(roles, dict) else []):
-        if key not in ROLE_ORDER:
-            raise ValueError(f"Unknown role: {key}")
-        if isinstance(raw, dict) and raw.get("reports_to") == key:
-            raise ValueError(f"The {ROLE_INFO[key]['title']} cannot report to itself.")
-    team = {k: {"reports_to": (roles.get(k, {}) or {}).get("reports_to", DEFAULT_TEAM[k]["reports_to"])} for k in ROLE_ORDER}
-    for key in ROLE_ORDER:
-        if team[key]["reports_to"] not in (None, *ROLE_ORDER):
-            raise ValueError(f"The {ROLE_INFO[key]['title']} reports to an unknown role.")
-        if _has_loop(team, key):
-            raise ValueError(f"Reporting goes in a circle around the {ROLE_INFO[key]['title']}. Someone has to be at the top.")
+    roles = payload.get("roles", {}) if isinstance(payload.get("roles"), dict) else {}
+    customs = [k for k in roles if k not in ROLE_ORDER]
+    for key in customs:
+        if not CUSTOM_RE.match(str(key)) or not (roles[key] or {}).get("custom"):
+            raise ValueError(f"Unknown member: {key}")
+    if len(customs) > MAX_CUSTOM:
+        raise ValueError(f"At most {MAX_CUSTOM} members of your own.")
+    names = lambda k: (roles.get(k) or {}).get("title") or (ROLE_INFO[k]["title"] if k in ROLE_INFO else k)
+    for key in customs:
+        raw = roles[key]
+        if not str(raw.get("title", "")).strip():
+            raise ValueError("Every new member needs a name.")
+        if not str(raw.get("task", "")).strip():
+            raise ValueError(f"{names(key)} needs a task: what it should do every night shift.")
+        if raw.get("phase") not in PHASES:
+            raise ValueError(f"{names(key)} needs a phase: when it works.")
+    keys = list(ROLE_ORDER) + customs
+    boss = {k: (roles.get(k) or {}).get("reports_to", DEFAULT_TEAM.get(k, {}).get("reports_to", "reviewer")) for k in keys}
+    for key in keys:
+        if boss[key] == key:
+            raise ValueError(f"The {names(key)} cannot report to itself.")
+        if boss[key] not in (None, *keys):
+            raise ValueError(f"The {names(key)} reports to a member that does not exist.")
+    shape = {k: {"reports_to": boss[k]} for k in keys}
+    for key in keys:
+        if _has_loop(shape, key):
+            raise ValueError(f"Reporting goes in a circle around the {names(key)}. Someone has to be at the top.")
     saved_settings = payload.get("settings", {}) if isinstance(payload.get("settings"), dict) else {}
     for provider, value in (saved_settings.get("models") or {}).items():
         if provider in PROVIDERS:
             clean_model(value, provider)
-    for key, raw in (roles.items() if isinstance(roles, dict) else []):
+    for key, raw in roles.items():
         for provider, value in ((raw or {}).get("models") or {}).items() if isinstance(raw, dict) else []:
             if provider in PROVIDERS:
                 try:
                     clean_model(value, provider)
                 except ValueError as exc:
-                    raise ValueError(f"{ROLE_INFO[key]['title']}: {exc}")
+                    raise ValueError(f"{names(key)}: {exc}")
+    meetings = saved_settings.get("meetings", [])
+    if isinstance(meetings, list):
+        if len(meetings) > MAX_MEETINGS:
+            raise ValueError(f"At most {MAX_MEETINGS} meetings.")
+        for m in meetings:
+            if not isinstance(m, dict) or not str(m.get("name", "")).strip():
+                raise ValueError("Every meeting needs a name.")
+            if m.get("host") not in keys:
+                raise ValueError(f"The meeting '{m['name']}' needs a host from the team.")
+            if m.get("recorder") not in ("", None, *keys):
+                raise ValueError(f"The meeting '{m['name']}' has a recorder who is not on the team.")
     team, settings = normalise(payload)
     if not team[settings["lead"]]["enabled"]:
-        raise ValueError(f"The {ROLE_INFO[settings['lead']]['title']} picks the task, so it cannot be switched off.")
+        raise ValueError(f"The {title(team, settings['lead'])} picks the task, so it cannot be switched off.")
     return team, settings
+
+
+def new_custom_key(team, name):
+    base = "custom_" + (re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:24] or "member")
+    key, n = base, 2
+    while key in team:
+        key, n = f"{base}_{n}", n + 1
+    return key
 
 
 def load_config(path):
