@@ -125,6 +125,10 @@ not a structural review or a fix. Full current-state evidence: [REVIEW_CONSOLIDA
 | B87 | Verified | Low | Counter presentation / Test harness | a customer's slide-in drifted the portrait's width (240.0001) and was read mid-slide by the counter art suite; a second customer arriving mid-slide could also fight the first slide's tween | 0.59.2 | Automated: Counter art suite, GitHub Actions run 46160895420 (commit 44d90e0, 45 suites / 2,761 checks, 0 failures) |
 | B88 | Verified | Low | Counter presentation | while a customer slid in, the portrait's width still read back a hair over 240 px at a fractional x, so the First customer suite's exact 2x check failed when it happened to look mid-slide | 0.59.3 | Automated: First customer suite, GitHub Actions run 46198401378 (commit 8e2a1b6, 45 suites / 2,761 checks, 0 failures) |
 | B89 | Open | Low | Performance tooling | `tools/profile_bench.gd` silently measures Mara's laptop (case off the table) instead of the tower since 0.59.1, and its two "clamped" scenarios run unclamped since 0.58.4, so its numbers are not comparable with earlier reviews | — | Measured: scheduled performance review 2026-11-29 (Godot 4.7.2 headless, scratch probe); see details |
+| B90 | Fixed | Medium | Studio dashboard | an opened output panel closed by itself within two seconds and stayed on "Loading..." | 0.59.12 | Headless Chrome check in the build sandbox (not in CI); see details |
+| B91 | Fixed | High | Studio launcher | Night Shift Dashboard.bat closed at once and never started the dashboard | launcher, 29 Nov 2026 | User: the debug launcher worked, this one did not; see details |
+| B92 | Fixed | High | Studio dashboard | a running night shift was killed when the dashboard closed (run 20261129-022724 stopped at Art Polish) | 0.59.12 | Sandbox test: the studio is started as its own process; see details |
+| B93 | Fixed | Low | Studio dashboard | "Lost connection to the dashboard" stayed on screen after a single missed refresh | 0.59.12 | Headless Chrome check in the build sandbox (not in CI); see details |
 | B94 | Open | Medium | Hardware bench / Laptop | A shop RAM stick fitted to a laptop (or a desktop's ram_3) is rebuilt at rotation 0, which those slots refuse, so the next bench visit or "Rearrange drawer" drops it back to the drawer and unfits it | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
 | B95 | Open | Medium | Monitor / Windough | After clicking "Switch PC ON" the power button keeps keyboard focus, so Enter at the NightBoot screen (or on a selected desktop icon) presses it and switches the PC off | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
 | B96 | Open | Low | Monitor / Diagnosis | A PC that does not boot stays on NO SIGNAL with nothing to click, so Hardware check cannot run, yet diagnosis.gd still counts hardware_check as a way to find cooler_contact and psu_too_small | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
@@ -136,6 +140,7 @@ not a structural review or a fix. Full current-state evidence: [REVIEW_CONSOLIDA
 | B102 | Open | Low | Studio tooling | studio_app.py still lists the old four roles; the first line from a ten-role run (e.g. visionary) raises KeyError in _set_stage inside _poll, which stops the window updating; its history reads 04_review.md, now the art plan | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
 | B103 | Open | Low | Studio tooling | The studio writes files before any git step; a bad roadmap.json or project.godot block, or a failed branch checkout, leaves the changes uncommitted on the current branch and every later run refuses at git_ready | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
 | B104 | Open | Low | Studio tooling | User-reported (0.59.11 changelog): on the user's PC the dashboard server stopped a few seconds after the app window opened, without a logged reason (0.59.10 fixed an earlier stop when Chrome handed off) | — | User report recorded in the 0.59.11 changelog entry; cause unknown |
+| B105 | Fixed | Medium | Studio budgets | each step's token count included every earlier step that used the same AI connection, so spending grew too fast (and a provider that reported nothing counted as free) | 0.59.16 | Simulated night shift with CrewAI-style running totals; see details |
 
 ## Known limitations and design debt (not closed bugs)
 
@@ -1254,6 +1259,43 @@ then-current design wording do not override the current status, D150 or the late
 - Fix direction (for the owner): set `gs.desktop_first_ticket = true` in `profile_bench.gd` before `new_game` (or add separately named laptop scenarios), and rename or replace the two clamped scenarios. Optionally let `_running_a_test_suite()` also match the profiler scripts (tools/profile_ files) (hot file; coordinate first).
 - Regression / evidence: none yet; the profiler could print the job's `layout` and dust bundle count with its results, so a workload change is visible in the output.
 
+### B90 — dashboard output panels closed by themselves
+
+- Found: by the user, 29 November 2026, screen recording on 0.59.10: "once you click them they almost immediately close".
+- Reported by: user; diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: 0.59.12.
+- Root cause: the page rebuilt every team card on each 2-second refresh. The open `<details>` panel was replaced by a closed one, and the text fetched for it went into the element that had just been thrown away, so it stayed on "Loading...".
+- Reproduction: 0.59.10, open "Show output" on any card and wait two seconds.
+- Expected / actual: the output stays open and readable / it closes and shows "Loading...".
+- Regression / evidence: outputs now open in a side reader that refreshes never touch, and each section is redrawn only when its data changed. Headless Chrome in the build sandbox: the reader was still open with its text after 7 seconds (three refreshes). Not yet seen on the user's PC; no automated test in the repo.
+
+### B91 — Night Shift Dashboard.bat closed at once
+
+- Found: by the user, 29 November 2026 (screen recording): a command window flashed and closed; the debug launcher worked.
+- Reported by: user; diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: the launcher on the user's PC (outside the repo), 29 November 2026.
+- Root cause: inside an `if (...)` block the line `echo The Python environment (venv) is missing` contains a `)`. Windows reads it as the end of the block, the rest of the script becomes a syntax error, and cmd aborts the whole script, closing the window before anything is shown.
+- Expected / actual: the dashboard opens / the window closes with nothing started and nothing logged.
+- Regression / evidence: the launcher has no brackets inside its if-blocks and carries a comment saying why. Not yet confirmed on the user's PC.
+
+### B92 — closing the dashboard killed a running night shift
+
+- Found: run 20261129-022724 on the user's PC stopped at Art Polish (step "trying gemini") with no error, while the 0.59.9 dashboard closed.
+- Reported by: run folder and dashboard log; diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: 0.59.12.
+- Root cause: the studio ran as a child of the dashboard, and the dashboard terminated it whenever it shut down. In 0.59.8–0.59.9 the dashboard also shut down as soon as the browser process it launched exited, which Chrome and Edge do at once when they hand the window to a copy already running.
+- Expected / actual: a night shift keeps working until it finishes or the user stops it / it was killed mid-step.
+- Regression / evidence: the studio now starts as its own process with its own heartbeat in run_state.json; the dashboard closes only when its window says goodbye (or after 20 minutes without contact) and never stops a run. Stop asks the studio to stop after the current step; Force stop ends it. Sandbox test: Start, then closing the window, left the studio process running; the stop request ended a simulated run after its current step.
+
+### B93 — the lost-connection banner never cleared
+
+- Found: by the user, 29 November 2026 (screen recording): the banner stayed while the page kept updating.
+- Reported by: user; diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: 0.59.12.
+- Root cause: a single failed refresh showed the banner, and a successful refresh never removed it.
+- Expected / actual: the banner shows only while the dashboard is unreachable / it stayed for good after one missed refresh.
+- Regression / evidence: the banner appears after three failed refreshes in a row and clears on the next success. Checked in headless Chrome in the build sandbox.
+
 ### B94 — A shop RAM stick fitted to a laptop falls back into the drawer
 
 - Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PRs #98–#111), 29 November 2026
@@ -1362,3 +1404,12 @@ then-current design wording do not override the current status, D150 or the late
 - Root cause: Unknown. 0.59.10 fixed a different stop (the dashboard quit when Chrome handed off to a running copy and exited); that earlier fix also has no row of its own.
 - Expected / actual: the dashboard stays up while its window is open / "the server stopped a few seconds later without a logged reason".
 - Regression / evidence: none yet; `tools/studio/dashboard_log.txt` on the user's PC should now show the heartbeat and exit reason.
+
+### B105 — token counts grew across steps that shared an AI connection
+
+- Found: by code review while checking the user's report that "the token counter is not working", 29 November 2026. The user's run 20261129-033059 had no counts at all because it ran on 0.59.12, before counting existed; the review of CrewAI 1.15 on the user's PC found the second problem.
+- Reported by: user (symptom); diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: 0.59.16.
+- Root cause: CrewAI totals a crew's usage from `agent.llm.get_token_usage_summary()`, a running total kept per LLM object since it was made. The studio reuses one LLM object per provider and model, so every step reported its own tokens plus all earlier steps on that connection. A provider that reported nothing gave 0 tokens and $0.
+- Expected / actual: each step counts its own tokens / counts grew step by step (and unreported usage looked free).
+- Regression / evidence: each step's tokens are now the difference of the connection's total before and after it, including failed attempts (they are billed too); if nothing is reported the count is estimated from the text (about 4 characters per token) and marked "about" in the log and "~" in the dashboard. Simulated night shift with a stand-in that keeps a running total per connection: every step counted 12,000 tokens, the run 648,000 for 54 steps. Not yet confirmed against a real provider bill.
