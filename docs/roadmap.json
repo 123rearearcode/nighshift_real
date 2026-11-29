@@ -18,7 +18,7 @@
       "29 Nov 2026: added p16, the Night Shift studio (tooling, 0.59.3–0.59.19), so the timeline shows that work."
     ],
     "datesNote": "Future dates are planning forecasts, not agreed deadlines. The replacement monitor step inherits an unconfirmed window, not a new estimate. The 0.59.0 per-part-test reservation is released; Claude coordinates the monitor version. Only 0.60.0 (checker) remains reserved here. Later dates are not pulled forward; Steam launch has no date.",
-    "main": "0.59.21",
+    "main": "0.59.22",
     "notChecked": [
       "ChatGPT's playtest records (chatgpt.com library links) are not reachable from Claude; items that come from them are marked so.",
       "The forecast calendar is a planning assumption, not measured velocity."
@@ -26,7 +26,7 @@
     "repo": "https://github.com/123rearearcode/nighshift_real",
     "source": "ChatGPT's development roadmap (snapshot main 0.58.3 / 732a0e4), checked against the repository at main 0.58.5 and the work done in the Claude chat.",
     "title": "Nightshift roadmap",
-    "updatedAt": "2026-11-29T07:00:00Z",
+    "updatedAt": "2026-11-29T14:30:00Z",
     "live": "https://claude.ai/artifact/Q2BjGkZigwUqGzLjcE5p7C",
     "howToUpdate": "Agents: read this file before choosing work. When your PR finishes or changes a roadmap item, update that item's status/detail here in the same PR (keep ids; new items get a new id in their phase). Set about.main to the PR's version. Claude syncs this file with the live page the user edits; if they disagree, the live page wins. Latest explicit user scope decisions override stale snapshots, including the live page; carry D182–D184 into the next Claude sync. Cancelled tasks retain their ids and are excluded from active completion totals.",
     "scopeUpdatedBy": "Codex (GPT-6, model id not exposed by this session), ChatGPT Work",

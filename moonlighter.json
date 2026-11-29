@@ -1,0 +1,7 @@
+{
+  "kind": "godot",
+  "protected": ["art/", "addons/"],
+  "hot_files": ["bench_view.gd", "tool_rig.gd", "game_state.gd"],
+  "test_command": "",
+  "notes": "Nightshift is a 2D pixel-art PC repair and shop game in Godot 4.7.2 (AGENTS.md has the rules). Hot files have one owner: never change bench_view.gd, tool_rig.gd or game_state.gd. Never change art/; new art always needs the user's approval. Do not build anything in docs/DESIGN_PROPOSALS.md unless the user's orders ask for it. Version 0.60.0 is reserved for the scheduled code checker. Art direction: docs/ART_DIRECTION.md; art progress: docs/ART_PRODUCTION_PROGRESS.md; performance notes: docs/PERFORMANCE.md. Moonlighter runs the Godot test suites with the Godot program set in its Team setup."
+}
