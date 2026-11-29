@@ -82,6 +82,185 @@ new cache invalidation and static-layer contracts. No gameplay design or balance
 
 The Code checker adds the newest review directly below this line.
 
+### 2026-11-29: main df5c03f (0.57.8) → 6ca7278 (0.59.10)
+
+Signed: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), performance reviewer.
+
+Baseline: `df5c03f`, the "new" commit of the 2026-11-27 review. Runtime changed since then: 67 files
+under `scripts/` and `scenes/` (+4,343/−265 lines; PRs #84–#110). The main additions are Windough
+(`windough.gd`), laptops (`laptop.gd`, `pc_layout.gd`), the cable box (`cable_box.gd`,
+`cable_box_view.gd`, `cable_store.gd`), the backpack (`backpack_view.gd`), morning save backups
+(`save_backups.gd`), the dialogue box, the case cover and manual on the bench, and counter/room art and signs.
+Hot file `bench_view.gd` changed (+55 lines) and `game_state.gd` changed (+148); `tool_rig.gd` changed 4 lines (clamp off).
+Both profiler scripts and every salvage script are byte-identical at the two commits.
+
+**Method.**
+- Build: official Godot 4.7.2.stable.official.ed1daf0bf, Linux x86_64, `--headless`, one 4-vCPU cloud
+  container. Each commit in its own git worktree, imported once, run back to back, no other Godot process.
+- Committed `tools/profile_bench.gd` 8 times per commit (runs 1–4 old then new, 5–8 new then old);
+  `tools/profile_salvage_physics.gd` 4 times per commit (alternating order); A/A control: 4 alternating
+  `profile_bench` runs of `df5c03f` in two worktrees.
+- **Workload check (new this review):** the committed bench run on 0.59.10 was faster in every row, in 8 of
+  8 pairs (for example `vacuum_moving/physics` 3.66 → 2.15 ms, `save/full_dirty_pc` 2.98 → 1.60 ms median).
+  A scratch probe showed why: since 0.59.1, `GameState.new_game()` gives Mara's **laptop** (6 zones,
+  34 dust bundles, case `off_table`) instead of the **tower** (9 zones, 85 bundles, case open) whenever the
+  main script is not a `tools/test_*.gd` suite, and `profile_bench.gd` is not one. Those numbers measure a
+  smaller PC, not faster code. Filed as **B89**.
+- **Like-for-like run:** a scratch copy of `profile_bench.gd` with one added line after `use_test_save`,
+  `if "desktop_first_ticket" in gs: gs.desktop_first_ticket = true` (a no-op on the old commit, where the tower
+  is already the default), 8 more paired runs per commit in the same order. Not committed. **The first table is
+  this tower run.**
+- `clean_idle_clamped` and `paste_idle_clamped` print `clamp_engaged=false` on 0.59.10 (true on 0.57.8):
+  0.58.4 removed the hose clamp (`ToolRig.CLAMP_ENABLED = false`), so on new main these rows are an
+  unclamped idle bench under their old names. Part of B89.
+- Tables: milliseconds, "run 1 / run 2", the scripts' nearest-rank percentiles. Bench draw and save rows
+  have 30 samples, so p99 is the sample maximum. Headless `draw_cpu` is CPU command generation only, no GPU work.
+
+Tower job (scratch probe; old = 0.57.8 default, new = fixture flag set), runs 1 and 2, plus salvage runs 1 and 2:
+
+| Scenario | Mean old | Mean new | p95 old | p95 new | p99 old | p99 new |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| clean_idle_free/physics | 0.273 / 0.332 | 0.305 / 0.486 | 0.293 / 0.381 | 0.335 / 0.662 | 0.303 / 0.485 | 0.371 / 0.741 |
+| clean_idle_free/draw_cpu | 1.022 / 1.150 | 0.952 / 1.179 | 1.214 / 1.512 | 1.151 / 1.509 | 1.344 / 1.524 | 1.168 / 1.617 |
+| save/full_dirty_pc | 2.382 / 3.267 | 2.570 / 3.569 | 3.075 / 4.245 | 3.035 / 3.846 | 3.256 / 4.343 | 3.698 / 3.957 |
+| clean_idle_clamped/physics | 0.322 / 0.364 | 0.328 / 0.387 | 0.341 / 0.589 | 0.442 / 0.544 | 0.766 / 0.641 | 0.547 / 0.674 |
+| clean_idle_clamped/draw_cpu | 1.075 / 1.115 | 1.103 / 1.053 | 1.383 / 1.574 | 1.445 / 1.251 | 2.271 / 1.641 | 1.565 / 1.322 |
+| brush/physics | 0.397 / 0.667 | 0.436 / 0.551 | 0.440 / 0.839 | 0.465 / 0.875 | 0.484 / 1.573 | 0.592 / 0.951 |
+| brush/draw_cpu | 1.770 / 1.115 | 1.098 / 1.091 | 2.162 / 1.358 | 1.396 / 1.587 | 2.200 / 1.364 | 1.441 / 1.661 |
+| vacuum_moving/physics | 3.310 / 3.189 | 3.450 / 3.682 | 3.866 / 3.598 | 4.189 / 5.961 | 4.648 / 4.167 | 6.948 / 8.433 |
+| vacuum_moving/draw_cpu | 1.147 / 1.158 | 1.105 / 1.082 | 1.477 / 1.540 | 1.437 / 1.497 | 1.716 / 1.606 | 1.721 / 1.615 |
+| paste_idle_clamped/physics | 0.069 / 0.087 | 0.089 / 0.066 | 0.085 / 0.115 | 0.114 / 0.084 | 0.093 / 0.177 | 0.146 / 0.091 |
+| paste_idle_clamped/draw_cpu | 0.293 / 0.292 | 0.213 / 0.217 | 0.369 / 0.377 | 0.284 / 0.487 | 0.449 / 0.398 | 0.455 / 0.520 |
+| paste_flow/physics | 4.317 / 6.041 | 4.435 / 6.173 | 5.638 / 8.809 | 6.149 / 11.157 | 5.857 / 10.012 | 6.801 / 11.473 |
+| paste_flow/draw_cpu | 0.361 / 0.337 | 0.327 / 0.277 | 0.434 / 0.459 | 0.443 / 0.370 | 0.449 / 0.516 | 2.002 / 0.424 |
+
+Tower job, means over all 8 paired runs (ms):
+
+| Salvage 20 bodies / pulling | 0.643 / 0.680 | 0.649 / 0.867 | 0.880 / 0.817 | 0.850 / 1.055 | 2.408 / 2.230 | 1.008 / 1.264 |
+| Salvage 50 bodies / fall-and-settle | 1.000 / 1.097 | 1.085 / 1.286 | 1.255 / 1.395 | 1.555 / 1.696 | 1.956 / 1.809 | 1.986 / 3.088 |
+| Salvage 50 bodies / late-settle | 1.072 / 1.143 | 1.433 / 1.329 | 1.608 / 1.368 | 1.703 / 1.711 | 2.705 / 1.549 | 9.327 / 1.815 |
+| Salvage 50 bodies / pulling | 0.978 / 1.181 | 1.347 / 1.309 | 1.148 / 1.480 | 1.671 / 1.534 | 2.276 / 2.165 | 2.238 / 1.755 |
+| Salvage 100 bodies / fall-and-settle | 1.750 / 1.865 | 2.113 / 1.971 | 2.307 / 2.502 | 2.874 / 2.637 | 2.528 / 3.572 | 4.295 / 3.135 |
+| Salvage 100 bodies / late-settle | 1.809 / 1.829 | 2.251 / 2.184 | 2.199 / 2.159 | 2.698 / 3.056 | 3.193 / 3.427 | 3.560 / 3.343 |
+| Salvage 100 bodies / pulling | 1.858 / 1.904 | 2.416 / 2.195 | 2.244 / 2.410 | 3.255 / 3.348 | 2.958 / 2.548 | 3.747 / 3.973 |
+
+| Row (mean, ms) | Old min – max (median) | New min – max (median) | Paired new−old (median) | New higher in |
+| --- | ---: | ---: | ---: | ---: |
+| clean_idle_free/physics | 0.273 – 0.433 (0.331) | 0.294 – 0.540 (0.312) | +0.007 | 4/8 |
+| clean_idle_free/draw_cpu | 1.022 – 1.540 (1.105) | 0.952 – 1.377 (1.128) | -0.035 | 3/8 |
+| save/full_dirty_pc | 2.382 – 3.779 (3.073) | 2.435 – 4.369 (3.202) | +0.156 | 7/8 |
+| clean_idle_clamped/physics | 0.298 – 0.416 (0.332) | 0.280 – 0.816 (0.381) | +0.026 | 7/8 |
+| clean_idle_clamped/draw_cpu | 1.075 – 1.306 (1.117) | 1.047 – 1.992 (1.118) | +0.016 | 5/8 |
+
+Committed `profile_bench.gd` as it runs on each commit (old = tower, **new = laptop**: not comparable, shown so
+the drop is not misread as a speed-up):
+
+| Salvage 20 bodies / pulling | 0.643 / 0.680 | 0.649 / 0.867 | 0.880 / 0.817 | 0.850 / 1.055 | 2.408 / 2.230 | 1.008 / 1.264 |
+| Salvage 50 bodies / fall-and-settle | 1.000 / 1.097 | 1.085 / 1.286 | 1.255 / 1.395 | 1.555 / 1.696 | 1.956 / 1.809 | 1.986 / 3.088 |
+| Salvage 50 bodies / late-settle | 1.072 / 1.143 | 1.433 / 1.329 | 1.608 / 1.368 | 1.703 / 1.711 | 2.705 / 1.549 | 9.327 / 1.815 |
+| Salvage 50 bodies / pulling | 0.978 / 1.181 | 1.347 / 1.309 | 1.148 / 1.480 | 1.671 / 1.534 | 2.276 / 2.165 | 2.238 / 1.755 |
+| Salvage 100 bodies / fall-and-settle | 1.750 / 1.865 | 2.113 / 1.971 | 2.307 / 2.502 | 2.874 / 2.637 | 2.528 / 3.572 | 4.295 / 3.135 |
+| Salvage 100 bodies / late-settle | 1.809 / 1.829 | 2.251 / 2.184 | 2.199 / 2.159 | 2.698 / 3.056 | 3.193 / 3.427 | 3.560 / 3.343 |
+| Salvage 100 bodies / pulling | 1.858 / 1.904 | 2.416 / 2.195 | 2.244 / 2.410 | 3.255 / 3.348 | 2.958 / 2.548 | 3.747 / 3.973 |
+
+| Row (mean, ms) | Old min – max (median) | New min – max (median) | Paired new−old (median) | New higher in |
+| --- | ---: | ---: | ---: | ---: |
+| clean_idle_free/physics | 0.301 – 0.347 (0.342) | 0.205 – 0.277 (0.216) | -0.109 | 0/8 |
+| clean_idle_free/draw_cpu | 1.009 – 1.327 (1.092) | 0.648 – 0.855 (0.765) | -0.320 | 0/8 |
+| save/full_dirty_pc | 2.662 – 4.086 (2.983) | 1.317 – 2.459 (1.603) | -1.286 | 0/8 |
+| clean_idle_clamped/physics | 0.328 – 0.388 (0.342) | 0.188 – 0.248 (0.208) | -0.144 | 0/8 |
+| clean_idle_clamped/draw_cpu | 1.033 – 1.360 (1.144) | 0.680 – 0.929 (0.752) | -0.408 | 0/8 |
+
+Salvage physics, 4 runs per commit, mean range (median) and the worst p95/p99 (ms):
+
+| Row | Old mean | New mean | p95 old | p95 new | p99 old | p99 new |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 bodies / fall-and-settle | 0.549 – 0.687 (0.653) | 0.559 – 0.782 (0.623) | 0.868 | 1.086 | 1.726 | 1.399 |
+| 20 bodies / late-settle | 0.560 – 0.691 (0.603) | 0.353 – 0.761 (0.591) | 0.897 | 0.930 | 5.485 | 2.839 |
+| 20 bodies / pulling | 0.641 – 0.699 (0.661) | 0.538 – 0.867 (0.655) | 0.880 | 1.055 | 2.408 | 1.264 |
+| 50 bodies / fall-and-settle | 1.000 – 1.138 (1.106) | 1.032 – 1.286 (1.103) | 1.459 | 1.696 | 1.956 | 3.088 |
+| 50 bodies / late-settle | 1.072 – 1.159 (1.148) | 1.011 – 1.433 (1.260) | 1.608 | 1.711 | 3.291 | 9.327 |
+| 50 bodies / pulling | 0.978 – 1.207 (1.186) | 1.101 – 1.347 (1.300) | 1.480 | 1.671 | 3.380 | 2.238 |
+| 100 bodies / fall-and-settle | 1.750 – 2.059 (1.940) | 1.849 – 2.113 (2.032) | 2.620 | 2.874 | 4.219 | 4.295 |
+| 100 bodies / late-settle | 1.809 – 2.056 (1.881) | 1.819 – 2.251 (2.147) | 2.568 | 3.056 | 3.427 | 4.667 |
+| 100 bodies / pulling | 1.858 – 2.084 (1.957) | 2.027 – 2.416 (2.167) | 2.647 | 3.348 | 3.021 | 4.430 |
+
+A/A control, same commit `df5c03f` in two worktrees, 4 alternating runs, means (ms):
+
+| Row | Worktree A | Worktree B |
+| --- | ---: | ---: |
+| save/full_dirty_pc | 3.126, 3.864, 3.585, 4.122 | 2.789, 4.111, 2.560, 3.074 |
+| clean_idle_free/draw_cpu | 1.091, 1.454, 1.082, 1.115 | 1.077, 1.447, 0.992, 1.252 |
+| vacuum_moving/physics | 3.350, 4.326, 2.750, 3.070 | 3.580, 4.888, 3.476, 3.024 |
+| paste_flow/physics | 5.597, 7.142, 5.407, 6.005 | 6.213, 5.816, 4.747, 5.532 |
+
+New code, scratch probe (`CableBoxView.step(1/60)` after a fresh box was carried to the counter, 5 cables and 4
+knots, 600 steps idle and 339 while pulling one plug; 3 runs on 0.59.10, µs):
+
+| Case | Mean | p95 | p99 | max |
+| --- | ---: | ---: | ---: | ---: |
+| idle, nothing held | 339 / 351 / 374 | 365 / 437 / 483 | 382 / 489 / 970 | 392 / 1,664 / 1,564 |
+| pulling a plug | 334 / 440 / 470 | 364 / 507 / 706 | 391 / 658 / 2,576 | 411 / 1,045 / 3,648 |
+
+**Result.**
+- **No reproducible runtime regression on the tower bench.** Every row's old and new ranges overlap and
+  paired medians split both ways. `paste_idle_clamped/draw_cpu` and `paste_flow/draw_cpu` are a little
+  lower on new (−0.04 to −0.06 ms; 0.59.2 moved the thermal guide out of the bench redraw into `bench_manual.gd`).
+- **Watch item: `paste_flow/physics`** was higher on new in 7/8 pairs (median +0.55 ms, about 10%), but the
+  ranges overlap (4.3–6.0 vs 4.4–6.6 ms) and the A/A spread on identical code is 4.7–7.1 ms. Nothing on the paste
+  physics path changed in this range (`paste_sim.gd` and `mount_session.gd` untouched; `bench_thermal.gd` changed one
+  argument at the lever). Noise until it repeats. No bug filed.
+- **Watch item: salvage at 50/100 bodies** reads 5–14% higher on new by median over 4 runs, but the ranges overlap,
+  and no salvage script, autoload `_process` or project physics setting changed. Treated as container noise.
+- **Save: noise** (+0.16 ms paired median; A/A spread 2.56–4.12 ms on identical code).
+- **Measurement defect B89 (Low, tooling):** the committed bench measures a laptop on new main and an unclamped
+  bench under "clamped" names. Until it is fixed, compare only with the fixture flag set, or the numbers mislead.
+- **Cable box:** about 0.34–0.47 ms per frame while the box is open, idle or pulling, with one-off spikes up to 3.6 ms.
+  Under a quarter of a 16.7 ms frame; not a bug.
+
+**Code observations (runtime changed since df5c03f).**
+1. `scripts/view/cable_box_view.gd` `_process` → `step()` runs the full rope solve every frame while the box is
+   open, including when nothing is held and the ropes are at rest: 12 iterations over 5 ropes of 18–24 points, plus
+   the knot pass, then `queue_redraw()`. Each pass reads a `PackedVector2Array` out of the `ropes` dictionary,
+   writes to it and stores it back. While the dictionary still holds the array, the first write copies it
+   (copy-on-write), so a step makes roughly 2 × ropes + 12 × (ropes + 2 × knots) array copies. `_draw` then
+   strokes each rope 3–4 times with `draw_polyline` and every coil with 6 `draw_arc`s. Measured above: about 0.35 ms per step.
+2. `scripts/night/windough.gd` `_process` redraws every frame during the boot (BIOS 1.6 s + countdown 3 s + splash 2.4 s)
+   and while the monitor is busy. Each redraw draws 258 one-pixel scanline rects over the whole screen, one textured
+   rect per glyph (twice for shadowed text), and about 176 one-pixel rects for the splash bar. Not measured: no
+   profiler covers Windough. Probably well under 1 ms; it is bounded and only redraws while something moves.
+3. `scripts/view/paste_renderer.gd` `amount_text()` calls `paste.measure()` on every bench redraw. It is cached by
+   revision, so it is cheap at rest; during flow it means one 51 × 51 grid scan and one dictionary copy per changed
+   revision. The measured paste draw rows did not rise.
+4. `scripts/view/bench_view.gd` `_process` calls `manual.follow(thermal.guide_step(), thermal.guide_text())` every
+   frame in the paste stage. `guide_text()` formats a string in two cases; `follow` only redraws on change. Negligible.
+5. `scripts/rooms/room_view.gd` `_process` (every room, every frame) only reads the mouse position for the backpack
+   edge. Cheap. `_show_cable_box()` reads and sanitises the cable box file from disk on each room entry and each
+   time the box closes; these are click events, not per frame.
+6. `scripts/state/save_backups.gd` `take()` copies the save and its sidecars synchronously once per morning, then
+   prunes. It is on the morning step, not a per-frame path; acceptable.
+7. `scripts/view/backpack_view.gd` `_draw` redraws on mouse motion only while an item is held, and its textures are
+   cached per art and rotation. `scripts/ui/dialogue_box.gd` `_process` is idle unless text is typing. Fine.
+8. Still open from 2026-11-27: `testing_bay_view.gd` still takes a fresh `_record()` deep copy per helper call
+   (10 call sites), and `item_art.gd` lookups still build strings per call.
+
+**Ranked optimisation proposals (not implemented by the checker).**
+1. **B89, `tools/profile_bench.gd` (Claude, engineering):** set `gs.desktop_first_ticket = true` before `new_game`
+   (or add laptop scenarios beside the tower ones and label them), and rename or replace the two "clamped" scenarios
+   now that the clamp is gone. Optionally make `GameState._running_a_test_suite()` also treat `tools/profile_*.gd`
+   as a fixture run (hot file; coordinate first). Without this, every later review compares different PCs.
+2. **`scripts/view/cable_box_view.gd` (owner of the cable box, 0.58.3):** skip `step()` and the redraw while nothing
+   is held and the ropes have settled (a max-movement threshold), and in the solve read each rope's arrays once per
+   step, work on local copies and store them back once at the end. Expected to take the idle cost to near zero;
+   measure with a scratch probe like the one above before and after.
+3. `scripts/night/testing_bay_view.gd` (testing-bay owner): unchanged from the last review. Read the record and its
+   `known()` once per `_draw`/`_process` and pass them down.
+4. `scripts/night/windough.gd` (Windough owner, 0.59.0): draw the scanlines from one small tiled texture or a
+   `ColorRect` with a shader instead of 258 rects per redraw. Low priority; measure first.
+5. Profiler coverage (Claude, `tools/`): add a cable-box-open case, a Windough boot case and the laptop bench, plus
+   the testing-bay and counter-entry cases proposed on 2026-11-27.
+6. `scripts/view/item_art.gd`: cache by name (from the last review). Low priority.
+
 ### 2026-11-27: main 1897eda (0.57.2) → df5c03f (0.57.8)
 
 Signed: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), performance reviewer.
