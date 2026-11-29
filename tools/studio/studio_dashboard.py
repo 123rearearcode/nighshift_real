@@ -194,6 +194,53 @@ def run_summary(run):
     }
 
 
+PR_CACHE = {}   # url -> (checked_at, state)
+
+
+def pr_state(url):
+    """open / merged / closed / draft, from GitHub through the gh tool (cached for two minutes), or '' if unknown."""
+    if not url:
+        return ""
+    cached = PR_CACHE.get(url)
+    if cached and time.time() - cached[0] < 120:
+        return cached[1]
+    state = ""
+    if shutil.which("gh"):
+        try:
+            kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            match = re.match(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)", url)
+            if match:
+                out = subprocess.run(["gh", "api", f"repos/{match.group(1)}/pulls/{match.group(2)}"], capture_output=True,
+                                     text=True, timeout=15, cwd=str(PROJECT_ROOT), **kwargs)
+                if out.returncode == 0:
+                    data = json.loads(out.stdout)
+                    state = ("merged" if data.get("merged") else "draft" if data.get("draft") and data.get("state") == "open"
+                             else str(data.get("state", "")))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            state = ""
+    PR_CACHE[url] = (time.time(), state)
+    return state
+
+
+def final_version(run):
+    """The end result of one night: the last code the programmer handed in, what was published, and the verdict."""
+    state = read_json(run / "run_state.json") or {}
+    steps = state.get("steps", [])
+    code = [s for s in steps if str(s.get("kind", "")).startswith("code_r") and s.get("status") in ("done", "reused") and s.get("file")]
+    final_code = code[-1]["file"] if code else ""
+    files = state.get("files") or (re.findall(r"(?m)^FILE: (.+?)\s*$", read_text(run / final_code)) if final_code else [])
+    review = [s for s in steps if s.get("kind") == "review" and s.get("file")]
+    verdict_text = read_text(run / review[-1]["file"])[:80].upper() if review else ""
+    verdict = "APPROVE" if "APPROVE" in verdict_text else ("REVISE" if "REVISE" in verdict_text else "")
+    pr = state.get("pr", "")
+    return {
+        "run": run.name, "status": run_status(state) if state else "old", "task": state.get("task", ""),
+        "outcome": state.get("outcome", ""), "pr": pr, "pr_state": pr_state(pr), "version": state.get("version", ""),
+        "files": files[:30], "final_code": final_code, "verdict": verdict, "spent": state.get("spent_usd", 0.0),
+        "report": (run / "boss_report.md").exists(), "resumed_from": state.get("resumed_from", ""),
+    }
+
+
 def build_state():
     runs = all_runs()
     run = runs[0] if runs else None
@@ -266,12 +313,24 @@ def build_state():
         "next_budget": {"usd": settings["run_budget_usd"], "tokens": settings["run_budget_tokens"]},
         "report": latest_report(runs),
         "chat": read_chat(),
+        "finals": [final_version(r) for r in runs[:15]] if want_finals() else None,
         "chat_pending": chat_pending(),
         "chat_error": chat_error(),
         "resumable": resumable(run, state, status),
         "outcome": (state or {}).get("outcome", ""),
         "resumed_from": (state or {}).get("resumed_from", ""),
     }
+
+
+FINALS = {"at": 0.0}
+
+
+def want_finals():
+    """The final-versions table asks GitHub about each PR, so build it at most every 20 seconds."""
+    if time.time() - FINALS["at"] < 20:
+        return False
+    FINALS["at"] = time.time()
+    return True
 
 
 def chat_error():
@@ -766,7 +825,7 @@ PAGE = r"""<!DOCTYPE html>
   <button data-tab="live" class="on">Live</button>
   <button data-tab="setup">Team setup</button>
   <button data-tab="runs">Runs</button>
-  <button data-tab="reports">Reports</button>
+  <button data-tab="reports">The boss</button>
 </nav>
 <div id="banner" class="banner"></div>
 
@@ -920,6 +979,11 @@ PAGE = r"""<!DOCTYPE html>
 </div>
 
 <div id="tab-reports" class="tab">
+  <section style="margin-bottom:14px">
+    <h2>Final versions <span class="muted" style="text-transform:none;letter-spacing:0">· what each night of work delivered</span></h2>
+    <table><thead><tr><th>Night</th><th>Task</th><th>Result</th><th>Version</th><th>Files changed</th><th>Boss verdict</th><th>Spent</th><th></th></tr></thead>
+    <tbody id="finals"><tr><td class="muted" colspan="8">Loading...</td></tr></tbody></table>
+  </section>
   <section>
     <h2>Every report from the boss</h2>
     <table><thead><tr><th>Run</th><th>State</th><th>Task</th><th>Spent</th><th></th></tr></thead><tbody id="reports"></tbody></table>
@@ -1144,6 +1208,32 @@ function render() {
     $("report").textContent = S.report ? S.report.text : "No report yet. The boss reports at the end of every night shift.";
     $("report").className = "report" + (S.report ? "" : " muted");
     $("reportRun").textContent = S.report ? "· run " + S.report.run : "";
+  }
+  // final versions (refreshed by the server at most every 20 seconds)
+  if (S.finals && changed("finals", S.finals)) {
+    const body = $("finals"); body.replaceChildren();
+    const OUT = {published: "Pull request opened", nothing: "No code changes", off: "Kept in the run folder (publishing off)",
+                 not_applied: "Not applied", failed: "Publishing failed", "": "Did not finish"};
+    for (const f of S.finals) {
+      const tr = el("tr");
+      const res = el("td");
+      if (f.pr) {
+        const a = el("a", "", "PR " + f.pr.split("/").pop()); a.href = f.pr; a.target = "_blank"; a.rel = "noopener"; res.append(a);
+        if (f.pr_state) res.append(" ", el("span", "pill " + ({merged: "DONE", open: "WORKING", draft: "WAITING", closed: "OFF"}[f.pr_state] || "IDLE"), f.pr_state));
+      } else {
+        res.append(el("span", "", OUT[f.outcome] || f.outcome));
+        if (f.status !== "finished" && f.status !== "old") res.append(" ", el("span", "pill " + f.status, STATUS_WORDS[f.status] || f.status));
+      }
+      if (f.resumed_from) res.append(el("div", "muted", "continued from " + f.resumed_from));
+      const files = el("td", "muted"); files.textContent = f.files.length ? f.files.slice(0, 4).join(", ") + (f.files.length > 4 ? " +" + (f.files.length - 4) : "") : "none";
+      const acts = el("td");
+      if (f.final_code) { const b = el("button", "link", "Final code"); b.onclick = () => showFile(f.run, f.final_code, "Final code, night " + f.run); acts.append(b); }
+      if (f.report) { const b = el("button", "link", "Report"); b.onclick = () => showFile(f.run, "boss_report.md", "Report for night " + f.run); acts.append(b); }
+      tr.append(el("td", "", f.run), el("td", "", f.task || ""), res, el("td", "", f.version || ""), files,
+                el("td", "", f.verdict || "not reviewed"), el("td", "money", f.spent ? "$" + f.spent.toFixed(2) : ""), acts);
+      body.append(tr);
+    }
+    if (!S.finals.length) body.append(el("tr", "", "No night shifts yet."));
   }
   // reports tab
   if (changed("reports", S.runs.map((r) => [r.name, r.has_report, r.status]))) {

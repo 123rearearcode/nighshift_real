@@ -174,6 +174,42 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.17 - 2026-11-29 - Night Shift dashboard: final versions of each night
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.16 (after PRs #118, #112 and #114)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. The dashboard was served in the build sandbox against a simulated night pointed at a real PR (#118):
+the table showed the night, its PR as merged (read from GitHub's REST API with gh), version, files, verdict and spending,
+and the final code opened in the reader. No live model call was made.
+
+### Added / Changed / Fixed / Removed
+- The Reports tab is now "The boss" and starts with Final versions: one row per night with its task, its result (the pull
+  request and its live state on GitHub: draft, open, merged or closed; or why nothing was published), the version, the
+  files changed, the boss's verdict, the spending, and buttons for the final code and the report. A continued night says
+  which night it continued.
+- The studio records the version and files of a published change in the run state.
+- PR states are read with `gh api` (REST), cached for two minutes; the table is rebuilt at most every 20 seconds.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_dashboard.py` | M | Final versions table, PR state lookup |
+| `tools/studio/nightshift_studio.py` | M | Version and files of a published change kept in the run state |
+| `project.godot` | M | Version 0.59.17 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.17 |
+| `README.md` | M | Title shows v0.59.17 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Headless Chrome: Final versions row, PR state "merged" for #118, final code opened, no script errors.
+- Project checks and bug register: see CI.
+- Not done: live model calls, Godot run, the dashboard on Windows.
+
+
 ## 0.59.16 - 2026-11-29 - Night Shift studio: ask the boss, org chart, token counting fixed
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC

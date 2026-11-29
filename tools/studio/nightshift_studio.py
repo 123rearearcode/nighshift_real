@@ -1267,6 +1267,7 @@ def apply_and_publish(shift, brief, code_output, review, archive, current, today
         "### Models",
         signature,
     ])
+    STATE.set(version=new_version, files=applied)
     message = publish(title, body, signature)
     return ("published" if "/pull/" in message else "failed"), message
 
