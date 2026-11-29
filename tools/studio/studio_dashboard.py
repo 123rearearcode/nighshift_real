@@ -39,13 +39,6 @@ RUN_RE = re.compile(r"\d{8}-\d{6}")
 FILE_RE = re.compile(r"(\d\d_[a-z0-9_]+\.(md|txt)|archive\.md|00_steps\.txt)")
 ALIVE_SECONDS = 60                                    # the studio writes a heartbeat every 10 seconds
 
-MODEL_DEFAULTS = {
-    "gemini": ("GEMINI_MODEL", "gemini/gemini-3.8-flash"),
-    "openai": ("OPENAI_MODEL", "openai/gpt-5.6-terra"),
-    "anthropic": ("ANTHROPIC_MODEL", "anthropic/claude-opus-5-5"),
-}
-STAGE_OVERRIDES = {"programmer": ("anthropic", "PROGRAMMER_ANTHROPIC_MODEL", "anthropic/claude-sonnet-5-5")}
-
 SERVER = None
 LAST_SEEN = None      # last poll from the page
 BYE_AT = None         # the page said it was closing
@@ -92,12 +85,10 @@ def read_env():
     return values
 
 
-def model_for(role, provider):
-    env = read_env()
-    if role in STAGE_OVERRIDES and STAGE_OVERRIDES[role][0] == provider:
-        return env.get(STAGE_OVERRIDES[role][1]) or STAGE_OVERRIDES[role][2]
-    var, default = MODEL_DEFAULTS[provider]
-    return env.get(var) or default
+def model_for(role, provider, team=None, settings=None):
+    if team is None:
+        team, settings = td.load_config(CONFIG_PATH)
+    return td.resolve_model(team, settings, role, provider, read_env())
 
 
 def find_app_browser():
@@ -236,7 +227,7 @@ def build_state():
             "enabled": team[key]["enabled"], "status": state_word,
             "reports_to": td.ROLE_INFO[team[key]["reports_to"]]["title"] if team[key]["reports_to"] else "",
             "level": td.distance(team, key),
-            "chain": [f"{td.PROVIDER_LABELS[p]} ({model_for(key, p)})" for p in team[key]["providers"]],
+            "chain": [f"{td.PROVIDER_LABELS[p]} ({model_for(key, p, team, settings)})" for p in team[key]["providers"]],
             "last_line": my_lines[-1] if my_lines else "",
             "steps": [{"n": s["n"], "title": s["title"], "status": s["status"], "file": s.get("file", "")} for s in mine],
         })
@@ -254,6 +245,7 @@ def build_state():
         "notes": (state or {}).get("notes", {}),
         "roles": roles,
         "lead": settings["lead"],
+        "refresh": settings["refresh_seconds"],
         "log": log[-400:],
         "console": read_text(CONSOLE_LOG, 12000).splitlines()[-80:],
         "macro": macro_progress(),
@@ -327,10 +319,16 @@ def force_stop():
 
 def config_payload():
     team, settings = td.load_config(CONFIG_PATH)
+    env = read_env()
+    blank = {k: dict(v, models={p: "" for p in td.PROVIDERS}) for k, v in team.items()}
+    plain = dict(settings, models={p: "" for p in td.PROVIDERS})
     return {
-        "team": team, "settings": settings, "order": td.ROLE_ORDER,
-        "info": td.ROLE_INFO, "providers": td.PROVIDERS, "labels": td.PROVIDER_LABELS,
-        "models": {key: {p: model_for(key, p) for p in td.PROVIDERS} for key in td.ROLE_ORDER},
+        "team": team, "settings": settings, "order": td.ROLE_ORDER, "limits": td.LIMITS,
+        "info": td.ROLE_INFO, "prompts": td.ROLE_PROMPTS, "providers": td.PROVIDERS, "labels": td.PROVIDER_LABELS,
+        # what each member actually uses now, and what a blank box would mean
+        "models": {k: {p: td.resolve_model(team, settings, k, p, env) for p in td.PROVIDERS} for k in td.ROLE_ORDER},
+        "member_defaults": {k: {p: td.resolve_model(blank, settings, k, p, env) for p in td.PROVIDERS} for k in td.ROLE_ORDER},
+        "team_defaults": {p: td.resolve_model(blank, plain, "reviewer", p, env) for p in td.PROVIDERS},
     }
 
 
@@ -534,7 +532,11 @@ PAGE = r"""<!DOCTYPE html>
   .switch input:checked + span::before { transform:translateX(14px); }
   pre { white-space:pre-wrap; word-break:break-word; font:12px/1.5 Consolas,"Cascadia Mono",monospace; background:#0d0f13; border:1px solid var(--line); border-radius:6px; padding:9px; margin:0; }
   pre.log { max-height:360px; overflow:auto; }
-  select, input[type=number] { font:inherit; color:var(--text); background:#0f1115; border:1px solid var(--line); border-radius:6px; padding:4px 6px; }
+  input.wide { width:100%; }
+  .drawer label.block { display:block; color:var(--dim); margin:12px 0 4px; }
+  .drawer input[type=text] { width:100%; }
+  .tag { font-size:11px; color:var(--trouble); margin-left:6px; }
+  select, input[type=number], input[type=text] { font:inherit; color:var(--text); background:#0f1115; border:1px solid var(--line); border-radius:6px; padding:4px 6px; }
   table { width:100%; border-collapse:collapse; }
   td, th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:middle; }
   th { color:var(--dim); font-weight:600; font-size:12px; }
@@ -651,9 +653,25 @@ PAGE = r"""<!DOCTYPE html>
         <div class="checks"><label><input type="checkbox" id="mPlan"> After planning</label><label><input type="checkbox" id="mBuild"> After the build</label></div></div>
       <div class="field"><label>Who attends</label><div class="checks" id="attendees"></div>
         <div class="hint">Tick nobody to invite everyone who is switched on.</div></div>
+      <h2 style="margin-top:18px">Models and reliability</h2>
+      <div class="field"><label for="mAnthropic">Claude model</label><input type="text" id="mAnthropic" class="wide">
+        <div class="hint">Used by every member unless it has its own. Leave empty for the default shown in grey.</div></div>
+      <div class="field"><label for="mOpenai">ChatGPT model</label><input type="text" id="mOpenai" class="wide"></div>
+      <div class="field"><label for="mGemini">Gemini model</label><input type="text" id="mGemini" class="wide"></div>
+      <div class="field"><label for="retries">Tries per provider</label><select id="retries"></select>
+        <div class="hint">How often a member retries a failing provider before the next one in its order takes over.</div></div>
+      <div class="field"><label for="delay">Wait between tries (seconds)</label><input type="number" id="delay" min="0" max="300" style="width:90px"></div>
+      <h2 style="margin-top:18px">Output and reading</h2>
+      <div class="field"><label for="openPr">At the end of a night shift</label>
+        <select id="openPr"><option value="1">Apply the change and open a draft pull request</option><option value="0">Keep the change in the run folder only</option></select></div>
+      <div class="field"><label for="handoff">HANDOFF.md read by everyone</label><input type="number" id="handoff" min="2000" max="200000" step="1000" style="width:110px">
+        <div class="hint">Characters. More gives the team more history and costs more per call.</div></div>
+      <div class="field"><label for="words">Longest meeting answer (words)</label><input type="number" id="words" min="30" max="500" style="width:90px"></div>
+      <div class="field"><label for="bullets">Most bullets in a relay</label><input type="number" id="bullets" min="3" max="30" style="width:90px"></div>
+      <div class="field"><label for="refresh">Dashboard refresh (seconds)</label><input type="number" id="refresh" min="1" max="30" style="width:90px"></div>
       <h2 style="margin-top:18px">Members</h2>
       <div style="overflow:auto"><table>
-        <thead><tr><th>Member</th><th>On</th><th>Reports to</th><th>1st choice</th><th>2nd</th><th>3rd</th><th>Memory (runs)</th></tr></thead>
+        <thead><tr><th>Member</th><th>On</th><th>Reports to</th><th>1st choice</th><th>2nd</th><th>3rd</th><th>Memory (runs)</th><th>Instructions and models</th></tr></thead>
         <tbody id="members"></tbody>
       </table></div>
       <div class="row" style="margin-top:14px">
@@ -783,7 +801,7 @@ function stepRow(s, run) {
 }
 
 /* ---------------- live ---------------- */
-async function poll() {
+var poll = async function () {
   try {
     S = await api("/api/state");
     failures = 0;
@@ -793,7 +811,7 @@ async function poll() {
     failures += 1;
     if (failures >= 3) { banner("Lost contact with the dashboard. Start it again with Night Shift Dashboard.bat.", true); $("banner").dataset.lost = "1"; }
   }
-}
+};
 function render() {
   $("version").textContent = "Project " + S.version;
   const pill = $("statusPill");
@@ -911,6 +929,12 @@ function drawSetup() {
   options($("host"), roleItems, s.meetings.host);
   $("style").value = s.meetings.style;
   $("mPlan").checked = s.meetings.after_planning; $("mBuild").checked = s.meetings.after_build;
+  for (const [id, p] of [["mAnthropic", "anthropic"], ["mOpenai", "openai"], ["mGemini", "gemini"]]) {
+    $(id).value = s.models[p] || ""; $(id).placeholder = CFG.team_defaults[p];
+  }
+  options($("retries"), [1, 2, 3, 4, 5].map((n) => [String(n), String(n)]), String(s.retries));
+  $("delay").value = s.retry_delay; $("openPr").value = s.open_pr ? "1" : "0"; $("handoff").value = s.handoff_chars;
+  $("words").value = s.answer_words; $("bullets").value = s.relay_bullets; $("refresh").value = s.refresh_seconds;
   const att = $("attendees"); att.replaceChildren();
   for (const k of order) { const l = el("label"); const c = el("input"); c.type = "checkbox"; c.value = k; c.checked = s.meetings.attendees.includes(k); c.onchange = preview; l.append(c, roleTitle(k)); att.append(l); }
   const body = $("members"); body.replaceChildren();
@@ -925,9 +949,13 @@ function drawSetup() {
     for (let i = 0; i < 3; i++) { const sel = el("select", "prov"); options(sel, provItems, t[k].providers[i]); const td = el("td"); td.append(sel); tr.append(td); }
     const mem = el("input"); mem.type = "number"; mem.min = 0; mem.max = 50; mem.value = t[k].memory_runs; mem.className = "mem"; mem.style.width = "64px";
     const td = el("td"); td.append(mem); tr.append(td);
+    const edit = el("td"); const eb = el("button", "link", "Edit"); eb.onclick = () => editMember(k); edit.append(eb);
+    const custom = t[k].goal || t[k].backstory || t[k].orders || CFG.providers.some((p) => t[k].models[p]);
+    if (custom) edit.append(el("span", "tag", "custom"));
+    tr.append(edit);
     body.append(tr);
   }
-  const lines = CFG.order.map((k) => roleTitle(k) + ": " + t[k].providers.map((p) => CFG.labels[p] + " = " + CFG.models[k][p]).join(", "));
+  const lines = CFG.order.map((k) => roleTitle(k) + ": " + t[k].providers.map((p) => CFG.labels[p] + " " + CFG.models[k][p]).join(" → "));
   $("models").replaceChildren(...lines.map((l) => el("div", "", l)));
   for (const n of document.querySelectorAll("#tab-setup select, #tab-setup input")) n.addEventListener("change", preview);
   preview();
@@ -937,12 +965,18 @@ function collect() {
   for (const tr of document.querySelectorAll("#members tr")) {
     const provs = [...tr.querySelectorAll(".prov")].map((s) => s.value);
     const ordered = []; for (const p of provs.concat(CFG.providers)) if (!ordered.includes(p)) ordered.push(p);
-    roles[tr.dataset.key] = {enabled: tr.querySelector(".on").checked, reports_to: tr.querySelector(".rep").value || null,
-                             providers: ordered, memory_runs: Number(tr.querySelector(".mem").value || 0)};
+    const k = tr.dataset.key, saved = CFG.team[k];
+    roles[k] = {enabled: tr.querySelector(".on").checked, reports_to: tr.querySelector(".rep").value || null,
+                providers: ordered, memory_runs: Number(tr.querySelector(".mem").value || 0),
+                models: saved.models, goal: saved.goal, backstory: saved.backstory, orders: saved.orders};
   }
   const attendees = [...document.querySelectorAll("#attendees input:checked")].map((c) => c.value);
   return {roles, settings: {lead: $("lead").value, report_reach: Number($("reach").value), fix_rounds: Number($("fix").value),
-          meetings: {host: $("host").value, style: $("style").value, after_planning: $("mPlan").checked, after_build: $("mBuild").checked, attendees}}};
+          meetings: {host: $("host").value, style: $("style").value, after_planning: $("mPlan").checked, after_build: $("mBuild").checked, attendees},
+          models: {anthropic: $("mAnthropic").value.trim(), openai: $("mOpenai").value.trim(), gemini: $("mGemini").value.trim()},
+          retries: Number($("retries").value), retry_delay: Number($("delay").value), open_pr: $("openPr").value === "1",
+          handoff_chars: Number($("handoff").value), answer_words: Number($("words").value), relay_bullets: Number($("bullets").value),
+          refresh_seconds: Number($("refresh").value)}};
 }
 function preview() {
   const c = collect(), roles = c.roles, s = c.settings;
@@ -969,6 +1003,37 @@ function preview() {
   $("cost").replaceChildren(
     el("div", "", "Up to " + total + " AI calls per night shift (switched-off members are skipped)."),
     el("div", "muted", "Meetings: " + per * meetings + " calls. Each fix round: 3 calls. Each call may also read project files."));
+}
+function editMember(k) {
+  const m = CFG.team[k], d = CFG.prompts[k];
+  const nodes = [el("p", "muted", CFG.info[k].does + " Leave a box empty to use the built-in text shown in grey.")];
+  const area = (label, value, placeholder) => {
+    const a = el("textarea"); a.value = value || ""; a.placeholder = placeholder; a.maxLength = 3000;
+    nodes.push(el("label", "block", label), a); return a;
+  };
+  const goal = area("Goal", m.goal, d.goal);
+  const story = area("Who it is (backstory)", m.backstory, d.backstory);
+  const orders = area("Standing orders: extra instructions added to every step it does", m.orders, "For example: keep answers short; always name the files you read.");
+  nodes.push(el("label", "block", "Models (empty = the default in grey)"));
+  const boxes = {};
+  for (const p of CFG.providers) {
+    const row = el("div", "field"); const input = el("input"); input.type = "text"; input.value = m.models[p] || "";
+    input.placeholder = CFG.member_defaults[k][p]; boxes[p] = input;
+    row.append(el("label", "", CFG.labels[p]), input); nodes.push(row);
+  }
+  const note = el("span", "muted");
+  const save = el("button", "primary", "Save member");
+  save.onclick = async () => {
+    const before = JSON.parse(JSON.stringify(m));
+    Object.assign(m, {goal: goal.value.trim(), backstory: story.value.trim(), orders: orders.value.trim(),
+                      models: Object.fromEntries(CFG.providers.map((p) => [p, boxes[p].value.trim()]))});
+    try { const r = await api("/api/config", collect()); CFG = r.config; drawSetup(); closeDrawer(); $("setupNote").textContent = r.message; drawn.team = null; poll(); }
+    catch (e) { Object.assign(m, before); note.textContent = e.message; }
+  };
+  const reset = el("button", "", "Back to built-in");
+  reset.onclick = () => { goal.value = ""; story.value = ""; orders.value = ""; for (const p of CFG.providers) boxes[p].value = ""; };
+  const row = el("div", "row"); row.style.marginTop = "14px"; row.append(save, reset, note); nodes.push(row);
+  openDrawer(roleTitle(k), nodes);
 }
 async function saveSetup() {
   try { const d = await api("/api/config", collect()); CFG = d.config; drawSetup(); $("setupNote").textContent = d.message; drawn.team = null; poll(); }
@@ -1001,8 +1066,12 @@ $("ordersBtn").onclick = async () => { const d = await act("/api/orders", {text:
 $("saveSetup").onclick = saveSetup; $("resetSetup").onclick = resetSetup;
 window.addEventListener("pagehide", () => navigator.sendBeacon("/api/bye", "{}"));
 api("/api/orders").then((d) => { $("orders").value = d.text || ""; }).catch(() => {});
+let timer = null, every = 2;
+function schedule() { if (timer) clearInterval(timer); timer = setInterval(poll, every * 1000); }
+const firstPoll = poll;
+poll = async function () { await firstPoll(); if (S && S.refresh && S.refresh !== every) { every = S.refresh; schedule(); } };
 poll();
-setInterval(poll, 2000);
+schedule();
 </script>
 </body>
 </html>

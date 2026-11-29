@@ -142,6 +142,54 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.13 - 2026-11-29 - Night Shift studio: everything configurable in the dashboard
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.12 (PR #113)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. No live model call was made. Simulated night shifts in the build sandbox (AI library replaced by a
+stand-in that fills every prompt as CrewAI would) used a custom per-member model, a custom team model, standing orders,
+one try per provider, shorter meeting answers and publishing off; the default setup still ran its 37 steps. The new
+setup screens were driven in headless Chrome. Not yet seen on the user's PC.
+
+### Added / Changed / Fixed / Removed
+- The dashboard's Team setup tab now also sets:
+  - the model for each provider (Claude, ChatGPT, Gemini) for the whole team; empty keeps the .env setting, then the built-in id;
+  - per member: its own model for each provider, its goal, its backstory, and standing orders added to every step it does
+    (Edit button; empty boxes keep the built-in text, shown in grey);
+  - tries per provider and the wait between tries;
+  - whether a night shift applies its change and opens a draft PR, or only keeps it in the run folder;
+  - how much of HANDOFF.md everyone reads, the longest meeting answer, the most bullets in a relay, the dashboard refresh.
+- Model ids are checked: each must start with its provider (anthropic/, openai/, gemini/). A wrong one is refused with a message.
+- The studio reads all of this before every call, so a change applies from the next step.
+- The built-in instructions moved from the studio into team_defaults.py, so the dashboard can show them.
+- Fixed in code and kept out of the dashboard on purpose: the folders the studio may write (scripts/, scenes/, docs/,
+  tools/, CHANGELOG.md, project.godot), the hot files it skips, and the output format the programmer must use. These
+  are the project's rules (AGENTS.md), not team preferences.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/team_defaults.py` | M | Built-in instructions and models; new settings, checks and model resolution |
+| `tools/studio/nightshift_studio.py` | M | Reads models, retries, instructions, lengths and publishing from the setup |
+| `tools/studio/studio_dashboard.py` | M | Models and reliability, Output and reading, member editor |
+| `project.godot` | M | Version 0.59.13 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.13 |
+| `README.md` | M | Title shows v0.59.13 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shifts: custom models used where set, standing orders reach only that member, publishing off leaves
+  the change in the run folder, default setup unchanged.
+- Headless Chrome: member editor opens, a wrong model id is refused, valid edits save to studio_config.json and show on
+  the Live tab, no script errors.
+- Project checks and bug register: see CI.
+- Not done: live model calls, Godot run, the dashboard on Windows.
+
+
 ## 0.59.12 - 2026-11-29 - Night Shift studio: team hierarchy, meetings, fix rounds, new dashboard
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
