@@ -7,6 +7,7 @@ Standard library only. Model names are read from .env; API keys are never read o
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -103,15 +104,29 @@ def shutdown_dashboard():
 
 
 def find_app_browser():
-    """Edge or Chrome, which ship with Windows, can open a window with no tabs or address bar."""
+    """Edge or Chrome, which ship with Windows, can open a window with no tabs or address bar.
+
+    Checks the install folders (including the version subfolders Edge and Chrome use), then the PATH.
+    Returns the first match, or None."""
     roots = [os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
              os.environ.get("ProgramFiles", r"C:\Program Files"),
              os.environ.get("LOCALAPPDATA", "")]
-    parts = [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"]
-    for part in parts:
+    installs = [r"Microsoft\Edge\Application", r"Google\Chrome\Application"]
+    for install in installs:
         for root in roots:
-            if root and Path(root, part).exists():
-                return str(Path(root, part))
+            if not root:
+                continue
+            folder = Path(root, install)
+            direct = folder / ("msedge.exe" if "Edge" in install else "chrome.exe")
+            if direct.exists():
+                return str(direct)
+            # Edge and Chrome sometimes keep the exe in a version subfolder
+            for match in sorted(folder.glob("*/" + direct.name), reverse=True) if folder.exists() else []:
+                return str(match)
+    for name in ("msedge.exe", "chrome.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
     return None
 
 
@@ -675,6 +690,7 @@ def main():
     say(f"Night Shift dashboard running at {url}")
 
     browser = find_app_browser()
+    say(f"App window browser: {browser or 'not found'}")
     if browser:
         # a separate profile folder keeps this a new window, not a tab in an open browser
         profile = STUDIO_DIR / "dashboard_profile"
@@ -697,4 +713,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:
+        # With no console (pythonw) a crash would be silent: write it to the log instead.
+        import traceback
+        say("The dashboard crashed:\n" + traceback.format_exc())
+        raise

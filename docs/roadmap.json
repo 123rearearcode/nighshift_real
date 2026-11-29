@@ -14,7 +14,7 @@
    "28 Nov (D182–D184): cancelled the six dedicated component test minigames and their former 0.59.0 reservation; p07 is now Claude’s monitor desktop work. GPU artifacting is an unscheduled candidate. Earlier correction entries retain their historical baselines."
   ],
   "datesNote": "Future dates are planning forecasts, not agreed deadlines. The replacement monitor step inherits an unconfirmed window, not a new estimate. The 0.59.0 per-part-test reservation is released; Claude coordinates the monitor version. Only 0.60.0 (checker) remains reserved here. Later dates are not pulled forward; Steam launch has no date.",
-  "main": "0.59.8",
+  "main": "0.59.9",
   "notChecked": [
    "ChatGPT's playtest records (chatgpt.com library links) are not reachable from Claude; items that come from them are marked so.",
    "The forecast calendar is a planning assumption, not measured velocity."
