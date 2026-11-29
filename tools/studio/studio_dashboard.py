@@ -80,6 +80,41 @@ MODEL_DEFAULTS = {
 STAGE_OVERRIDES = {"programmer": ("anthropic", "PROGRAMMER_ANTHROPIC_MODEL", "anthropic/claude-sonnet-5-5")}
 
 
+SERVER = None
+LOG_FILE = STUDIO_DIR / "dashboard_log.txt"
+
+
+def say(message):
+    """Print when there is a console; always append to dashboard_log.txt (the app has no console window)."""
+    if sys.stdout is not None:
+        print(message, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(message + "\n")
+    except OSError:
+        pass
+
+
+def shutdown_dashboard():
+    if STUDIO.running():
+        STUDIO.stop()
+    if SERVER is not None:
+        SERVER.shutdown()
+
+
+def find_app_browser():
+    """Edge or Chrome, which ship with Windows, can open a window with no tabs or address bar."""
+    roots = [os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+             os.environ.get("ProgramFiles", r"C:\Program Files"),
+             os.environ.get("LOCALAPPDATA", "")]
+    parts = [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"]
+    for part in parts:
+        for root in roots:
+            if root and Path(root, part).exists():
+                return str(Path(root, part))
+    return None
+
+
 # ---------------------------------------------------------------- data helpers
 def read_env():
     values = {}
@@ -206,11 +241,13 @@ class StudioProcess:
             if self.running():
                 return "The studio is already running."
             env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             self.proc = subprocess.Popen(
                 [sys.executable, "-u", str(STUDIO_SCRIPT)],
                 cwd=str(PROJECT_ROOT), env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
+                creationflags=flags,
             )
             threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
             return "Started a night shift."
@@ -348,6 +385,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if urlparse(self.path).path == "/api/quit":
+            self._json({"message": "Dashboard closed."})
+            threading.Thread(target=shutdown_dashboard, daemon=True).start()
+            return
         length = int(self.headers.get("Content-Length") or 0)
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
@@ -378,8 +419,12 @@ PAGE = r"""<!DOCTYPE html>
           --done:#3fb98a; --work:#4f9dfb; --wait:#6b7385; --trouble:#f0a03c; --off:#4a4f5c; --skip:#8b6fd6; }
   * { box-sizing:border-box; }
   body { margin:0; font:14px/1.45 system-ui,Segoe UI,Arial,sans-serif; background:var(--bg); color:var(--text); }
-  header { display:flex; align-items:center; gap:16px; padding:14px 20px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
-  header h1 { font-size:18px; margin:0; }
+  header { display:flex; align-items:center; gap:12px; padding:12px 20px; background:#181b22; border-bottom:1px solid var(--line); flex-wrap:wrap; position:sticky; top:0; z-index:5; }
+  header h1 { font-size:16px; margin:0; letter-spacing:.02em; display:flex; align-items:center; gap:8px; }
+  header h1::before { content:""; width:10px; height:10px; border-radius:50%; background:var(--done); box-shadow:0 0 0 3px rgba(63,185,138,.18); }
+  button.quiet { background:transparent; }
+  header .spacer { flex:1; }
+  .closed { margin:40px auto; max-width:420px; text-align:center; color:var(--dim); font-size:16px; }
   .muted { color:var(--dim); }
   button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:7px 14px; cursor:pointer; }
   button:hover:not(:disabled) { border-color:var(--work); }
@@ -427,6 +472,8 @@ PAGE = r"""<!DOCTYPE html>
   <span id="studioPill" class="pill">...</span>
   <button id="startBtn">Start a night shift</button>
   <button id="stopBtn">Stop</button>
+  <button id="quitBtn" class="quiet">Quit</button>
+  <span class="spacer"></span>
   <span class="muted" id="version"></span>
   <span class="muted" id="runName"></span>
 </header>
@@ -603,6 +650,11 @@ function render() {
 
 $("startBtn").addEventListener("click", () => post("/api/start"));
 $("stopBtn").addEventListener("click", () => post("/api/stop"));
+$("quitBtn").addEventListener("click", async () => {
+  if (!confirm("Quit the dashboard? A night shift that is running will be stopped.")) return;
+  try { await fetch("/api/quit", {method: "POST"}); } catch (e) {}
+  document.body.replaceChildren(el("div", "closed", "The dashboard is closed. You can close this window."));
+});
 $("filter").addEventListener("change", () => { filterValue = $("filter").value; render(); });
 poll();
 setInterval(poll, 2000);
@@ -613,20 +665,35 @@ setInterval(poll, 2000);
 
 
 def main():
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    global SERVER
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        SERVER = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:
-        print(f"Port {PORT} is already in use. Close the other Night Shift dashboard window and try again.")
+        say(f"Port {PORT} is already in use. Close the other Night Shift dashboard and try again.")
         return
     url = f"http://127.0.0.1:{PORT}/"
-    print(f"Night Shift dashboard is running at {url}")
-    print("Keep this window open while you use the dashboard. Closing it stops the dashboard and any studio run it started.")
-    threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    say(f"Night Shift dashboard running at {url}")
+
+    browser = find_app_browser()
+    if browser:
+        # a separate profile folder keeps this a new window, not a tab in an open browser
+        profile = STUDIO_DIR / "dashboard_profile"
+        window = subprocess.Popen([browser, f"--app={url}", "--window-size=1280,860",
+                                   f"--user-data-dir={profile}", "--no-first-run"])
+        # closing the window ends the dashboard (and any night shift it started)
+        threading.Thread(target=lambda: (window.wait(), shutdown_dashboard()), daemon=True).start()
+    else:
+        say("Edge or Chrome not found. Opening the dashboard in your default browser.")
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+
     try:
-        server.serve_forever()
+        SERVER.serve_forever()
     except KeyboardInterrupt:
-        print("Dashboard stopped.")
+        pass
+    finally:
+        if STUDIO.running():
+            STUDIO.stop()
+        say("Dashboard stopped.")
 
 
 if __name__ == "__main__":
