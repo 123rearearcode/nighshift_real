@@ -1964,7 +1964,7 @@
           "title": "Fix B101 (Studio tooling / Security, medium)",
           "status": "done",
           "order": 60,
-          "detail": "Fixed in Moonlighter 1.0.0 (its own repo): only the dashboard's own page may change things.",
+          "detail": "Fixed in Moonlighter 1.0 (its own repo): only the dashboard's own page may change things.",
           "refs": [
             "docs/BUGS.md"
           ],

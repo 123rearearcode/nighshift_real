@@ -174,7 +174,7 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
-## 0.59.21 - 2026-11-29 - The overnight AI studio moves to its own repo, Moonlighter
+## 0.59.21 - 2026-11-29 - Moonlighter 1.0: the overnight AI studio moves to its own repo
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
 - Based on: main 0.59.20 (PR #122)
@@ -182,7 +182,7 @@ the integrating contributor turns them into a numbered entry at merge time.
 
 ### Execution status
 Godot was not run: no game file changed. The studio's code now lives in Moonlighter, where its tests ran (17 tests,
-including six simulated shifts). PR #123 (lean mode for the studio here) is closed: that work is Moonlighter 1.0.0.
+including six simulated shifts). PR #123 (lean mode for the studio here) is closed: that work is Moonlighter 1.0.
 
 ### Added / Changed / Fixed / Removed
 - Removed `tools/studio` (the runner, dashboard, team setup, Godot test runner and the old window). The user decided
@@ -190,7 +190,7 @@ including six simulated shifts). PR #123 (lean mode for the studio here) is clos
   [Moonlighter](https://github.com/123rearearcode/moonlighter) (private). It still works on this repo from the user's
   PC and opens draft PRs here, on `moonlighter/...` branches, signed "Moonlighter".
 - README and DEVELOPMENT.md point to Moonlighter; the studio's file-map rows are gone.
-- Bugs: B101 and B102 fixed by the move (Moonlighter 1.0.0 has the B101 checks, with tests, and no old window); B103 and
+- Bugs: B101 and B102 fixed by the move (Moonlighter 1.0 has the B101 checks, with tests, and no old window); B103 and
   B104 stay open here as moved, tracked in Moonlighter as M1 and M2.
 - Roadmap: p16 is done and renamed "The Night Shift studio (now Moonlighter)"; p16-08 and p16-09 are closed here
   as moved; p16-10 records the move. The live roadmap page is synced after merge.
