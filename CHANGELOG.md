@@ -142,6 +142,112 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.16 - 2026-11-29 - Night Shift studio: ask the boss, org chart, token counting fixed
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: 0.59.15 (PR #117, not yet merged; this PR includes it)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. No live model call was made. Checked in the build sandbox with a stand-in AI: per-step token counts
+with CrewAI-style running totals per connection; the estimate when nothing is reported; a chat question answered from the
+team's state. The dashboard was driven in headless Chrome (org chart, chat, a failed answer shown). The user's PC run
+20261129-033059 was read: it ran on 0.59.12 (no counting yet), and the Anthropic account reported a low credit balance.
+
+### Added / Changed / Fixed / Removed
+- Ask the boss: a chat on the Live tab. Each question is answered by the lead's model in its own process, from the
+  newest night shift's state (steps, latest outputs, minutes, activity), the last reports, open bugs and the team setup;
+  it can read project files. Answers show the model, tokens and cost. The chat is kept in studio_memory/boss_chat.jsonl
+  and the lead reads the recent chat when it picks the next task, so instructions given there reach the team.
+- Org chart: Team setup shows the hierarchy as connected boxes under "You": name, job, who picks the task, meetings it
+  hosts or records, model order, budget, live status. It follows unsaved edits; clicking a member opens its editor.
+- Fixed B105: per-step token counts no longer include earlier steps on the same connection; failed attempts count; an
+  unreported count is estimated and marked (~).
+- The lead is told the team can only edit files (no Godot run, playtest or art approval) and must pick work it can finish.
+  In run 20261129-033059 it chose a task that needed Godot runs and the programmer rightly refused to invent results.
+- CrewAI's verbose console output is off (one run had written a 32 MB console log); the step log is unchanged.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/nightshift_studio.py` | M | Per-step token difference, estimate, --ask chat mode, lead rule, quieter console |
+| `tools/studio/studio_dashboard.py` | M | Ask-the-boss chat, org chart, estimate markers |
+| `docs/BUGS.md` | M | B105 |
+| `project.godot` | M | Version 0.59.16 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.16 |
+| `README.md` | M | Title shows v0.59.16 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shift with running totals per connection: 12,000 tokens per step, 648,000 for 54 steps; with no usage
+  reported: estimates marked "about".
+- Simulated chat question: answered with provider, tokens and cost recorded.
+- Headless Chrome: org chart with all members and the user at the top; a click opens the editor; an unsaved change of
+  supervisor moves the box; the chat shows questions, answers and a failure message; no script errors.
+- Project checks and bug register: see CI.
+- Not done: live model calls (the counts are unconfirmed against a provider bill), Godot run, the dashboard on Windows.
+
+
+## 0.59.15 - 2026-11-29 - Night Shift studio: continuity, the boss's report, your own members, designed meetings
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.14 (PR #116)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. No live model call was made. Simulated night shifts in the build sandbox (stand-in AI that fills every
+prompt as CrewAI would): the default setup (54 steps: two meetings with minutes and one reconvene round); a run stopped
+after 20 steps and then continued (20 steps reused, 34 run, automatic report on the stop); a setup made in the dashboard
+with a renamed built-in member, a new member in the review phase and a new meeting reconvening twice (69 steps). The
+dashboard was driven in headless Chrome. Nothing has been seen on the user's PC yet.
+
+### Added / Changed / Fixed / Removed
+- Continuity: a night shift that stopped, failed, hit its budget, or finished without publishing can be continued from
+  Start ("Continue the unfinished night shift"). The new run reuses every finished step at no cost (status "reused") and
+  picks up at the step it stopped on, including a second try at the pull request. The lead also reads the last report.
+- The boss's report: at the end of every night shift the boss reports to the user in detail: what was done, what is in
+  progress, what is next, what it needs from the user, problems, spending. If a night shift ends early the studio writes
+  an automatic report (no AI call). Reports appear on the Live tab and in a new Reports tab, and build a history in
+  studio_memory/boss_reports.md. The lead now reports to the user at the top of the hierarchy.
+- Inspecting: every step keeps the exact instructions its member was given (NN_kind.prompt.md, without the shared project
+  context); the dashboard shows them with an Instructions button next to each step's Output.
+- Members: every member's name, one-line job, role name, goal, backstory and standing orders are editable. New members
+  can be added in the dashboard (name, task, phase, supervisor, models, budget) and deleted; up to 12. A new member works
+  in planning, checks (its findings go into the archivist's bug report) or review (the boss reads it), attends meetings
+  and reports up the hierarchy.
+- Meetings: a list the user designs (up to 8): name, when (start, after planning, after the build, before the review, end),
+  host, recorder, attendees, agenda, structure, and how often to reconvene. In a round table the host asks each attendee a
+  question; the recorder (the archivist by default) writes precise minutes and conclusions for each member's area (FOR
+  role: ...), sends them out, and the meeting reconvenes on them; each attendee confirms or corrects and says what it does
+  next; the recorder writes the final minutes. Conclusions reach each member's later steps. The minutes are kept in
+  studio_memory/minutes.md and in the host's and recorder's notes. The old single meeting setup is converted.
+- The step count (and the call count in Team setup) is now computed in one place, team_defaults.plan_count.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/team_defaults.py` | M | Editable and custom members, meeting list, phases, shared step count |
+| `tools/studio/nightshift_studio.py` | M | Continue runs, saved instructions, minutes and reconvening, custom members, boss report |
+| `tools/studio/studio_dashboard.py` | M | Report panel and Reports tab, Instructions, Continue at Start, member and meeting editors |
+| `project.godot` | M | Version 0.59.15 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.15 |
+| `README.md` | M | Title shows v0.59.15 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shifts: default, stop then continue, custom member and meeting.
+- Headless Chrome: report panel, Instructions, Continue offered at Start, member added, built-in member renamed, meeting
+  added with its call count, setup saved, Reports tab, no script errors.
+- Project checks and bug register: see CI.
+- Not done: live model calls, Godot run, the dashboard on Windows.
+
+### Open decisions
+- The default setup is now up to 54 calls per night shift (two meetings with every member and a reconvene round are 38
+  of them). Fewer attendees, check-in meetings or no reconvening cut that; Team setup shows the count.
+
+
 ## 0.59.14 - 2026-11-29 - Night Shift studio: budgets, spending, Mistral, API keys
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC

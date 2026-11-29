@@ -36,9 +36,12 @@ STUDIO_SCRIPT = Path(__file__).resolve().parent / "nightshift_studio.py"
 PORT = 8765
 PR_RE = re.compile(r"https://github\.com/\S+/pull/\d+")
 RUN_RE = re.compile(r"\d{8}-\d{6}")
-FILE_RE = re.compile(r"(\d\d_[a-z0-9_]+\.(md|txt)|archive\.md|00_steps\.txt)")
+FILE_RE = re.compile(r"(\d\d_[a-z0-9_]+(\.prompt)?\.(md|txt)|archive\.md|boss_report\.md|00_steps\.txt)")
+RESUMABLE = ("stopped", "budget", "failed", "lost")
 ALIVE_SECONDS = 60                                    # the studio writes a heartbeat every 10 seconds
 
+CHAT_PATH = STUDIO_DIR / "studio_memory" / "boss_chat.jsonl"
+ASK = {"proc": None, "id": "", "at": 0.0}
 SERVER = None
 LAST_SEEN = None      # last poll from the page
 BYE_AT = None         # the page said it was closing
@@ -184,6 +187,7 @@ def run_summary(run):
             pr = match.group(0)
     return {
         "spent": (state or {}).get("spent_usd", 0.0),
+        "has_report": (run / "boss_report.md").exists(),
         "name": run.name, "status": run_status(state) if state else ("finished" if (run / "10_archive.md").exists() else "old"),
         "task": (state or {}).get("task", ""), "steps": len((state or {}).get("steps", [])),
         "verdict": verdict, "pr": pr,
@@ -209,7 +213,7 @@ def build_state():
     current = next((s for s in reversed(steps) if s.get("status") == "running"), None) if status == "running" else None
 
     roles = []
-    for key in td.ROLE_ORDER:
+    for key in td.order(team):
         mine = [s for s in steps if s.get("role") == key]
         last = mine[-1] if mine else None
         my_lines = [line for line in log if f"] {key}:" in line]
@@ -224,15 +228,16 @@ def build_state():
         else:
             state_word = "WAITING" if status == "running" else "IDLE"
         roles.append({
-            "key": key, "title": td.ROLE_INFO[key]["title"], "does": td.ROLE_INFO[key]["does"],
+            "key": key, "title": team[key]["title"], "does": team[key]["does"] or team[key]["task"], "custom": team[key]["custom"],
             "enabled": team[key]["enabled"], "status": state_word,
-            "reports_to": td.ROLE_INFO[team[key]["reports_to"]]["title"] if team[key]["reports_to"] else "",
+            "reports_to": team[team[key]["reports_to"]]["title"] if team[key]["reports_to"] in team else "",
             "level": td.distance(team, key),
             "chain": [f"{td.PROVIDER_LABELS[p]} ({model_for(key, p, team, settings)})" for p in team[key]["providers"]],
             "last_line": my_lines[-1] if my_lines else "",
             "spent": (state or {}).get("spent_by_role", {}).get(key, {"usd": 0.0, "tokens": 0}),
             "budget_usd": team[key]["budget_usd"], "budget_tokens": team[key]["budget_tokens"],
-            "steps": [{"n": s["n"], "title": s["title"], "status": s["status"], "file": s.get("file", "")} for s in mine],
+            "steps": [{"n": s["n"], "title": s["title"], "status": s["status"], "file": s.get("file", ""),
+                       "prompt": s.get("prompt", ""), "provider": s.get("provider", "")} for s in mine],
         })
 
     return {
@@ -243,7 +248,7 @@ def build_state():
         "task": (state or {}).get("task", ""),
         "planned": (state or {}).get("planned_steps", 0),
         "steps": [{k: s.get(k) for k in ("n", "role", "title", "status", "provider", "file", "started", "ended",
-                                         "tokens_in", "tokens_out", "cost")} for s in steps],
+                                         "tokens_in", "tokens_out", "cost", "prompt", "estimated")} for s in steps],
         "spent_usd": (state or {}).get("spent_usd", 0.0), "spent_tokens": (state or {}).get("spent_tokens", 0),
         "budget_usd": (state or {}).get("budget_usd", 0.0), "budget_tokens": (state or {}).get("budget_tokens", 0),
         "unpriced": (state or {}).get("unpriced_models", []),
@@ -259,7 +264,44 @@ def build_state():
         "runs": [run_summary(r) for r in runs[:15]],
         "now": time.time(),
         "next_budget": {"usd": settings["run_budget_usd"], "tokens": settings["run_budget_tokens"]},
+        "report": latest_report(runs),
+        "chat": read_chat(),
+        "chat_pending": chat_pending(),
+        "chat_error": chat_error(),
+        "resumable": resumable(run, state, status),
+        "outcome": (state or {}).get("outcome", ""),
+        "resumed_from": (state or {}).get("resumed_from", ""),
     }
+
+
+def chat_error():
+    """If the last question's process ended without an answer, show why."""
+    proc = ASK["proc"]
+    if proc is None or proc.poll() is None or not ASK["id"]:
+        return ""
+    if any(m.get("id") == ASK["id"] + "-a" for m in read_chat(10)):
+        return ""
+    tail = read_text(STUDIO_DIR / "boss_chat_console.log", 1500).strip().splitlines()
+    return "The boss could not answer. " + (tail[-1] if tail else "")
+
+
+def latest_report(runs):
+    for run in runs[:30]:
+        text = read_text(run / "boss_report.md")
+        if text:
+            return {"run": run.name, "text": text}
+    return None
+
+
+def resumable(run, state, status):
+    """The newest run, if it ended before its work was published, so Start can continue it."""
+    if not run or not state or status in ("running", "starting"):
+        return None
+    done = [s for s in state.get("steps", []) if s.get("status") in ("done", "reused")]
+    unfinished = status in RESUMABLE or (status == "finished" and state.get("outcome") in ("not_applied", "failed", "off"))
+    if not done or not unfinished:
+        return None
+    return {"run": run.name, "task": state.get("task", ""), "done": len(done), "why": state.get("message") or state.get("outcome", "")}
 
 
 # ---------------------------------------------------------------- actions
@@ -295,7 +337,42 @@ def key_status():
     return {p: bool(env.get(var)) for p, var in td.KEY_VARS.items()}
 
 
-def start_studio(budget=None):
+def read_chat(limit=60):
+    out = []
+    for line in read_text(CHAT_PATH).splitlines()[-limit:]:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def chat_pending():
+    proc = ASK["proc"]
+    return proc is not None and proc.poll() is None
+
+
+def ask_boss(text):
+    """Send a question to the boss: it is answered by the studio in its own process (an AI call, so it costs a little)."""
+    text = (text or "").strip()[:4000]
+    if not text:
+        raise ValueError("Type a question first.")
+    if chat_pending():
+        raise ValueError("The boss is still answering your last question.")
+    message_id = f"m{int(time.time() * 1000)}"
+    CHAT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(CHAT_PATH, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"id": message_id, "role": "user", "text": text, "time": time.time()}, ensure_ascii=False) + "\n")
+    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    log = open(STUDIO_DIR / "boss_chat_console.log", "w", encoding="utf-8")
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    ASK.update(proc=subprocess.Popen([sys.executable, "-u", str(STUDIO_SCRIPT), "--ask", message_id], cwd=str(PROJECT_ROOT),
+                                     env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **kwargs),
+               id=message_id, at=time.time())
+    return message_id
+
+
+def start_studio(budget=None, resume=""):
     if budget is not None:
         team, settings = td.load_config(CONFIG_PATH)
         settings["run_budget_usd"] = td._money(budget.get("usd", 0))
@@ -312,6 +389,9 @@ def start_studio(budget=None):
     except OSError:
         pass
     env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    env.pop("STUDIO_RESUME", None)
+    if resume and RUN_RE.fullmatch(resume) and (RUNS_DIR / resume / "run_state.json").exists():
+        env["STUDIO_RESUME"] = resume
     console = open(CONSOLE_LOG, "w", encoding="utf-8")
     kwargs = {}
     if os.name == "nt":
@@ -322,7 +402,9 @@ def start_studio(budget=None):
     LAUNCHED["proc"] = subprocess.Popen([sys.executable, "-u", str(STUDIO_SCRIPT)], cwd=str(PROJECT_ROOT), env=env,
                                         stdout=console, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **kwargs)
     LAUNCHED["at"] = time.time()
-    say("Night shift started.")
+    say(f"Night shift started{' (continuing ' + resume + ')' if env.get('STUDIO_RESUME') else ''}.")
+    if env.get("STUDIO_RESUME"):
+        return f"Continuing the night shift from {resume}. Its finished steps are reused at no cost."
     return "Night shift started. The first step appears in a few seconds."
 
 
@@ -368,15 +450,17 @@ def config_payload():
     blank = {k: dict(v, models={p: "" for p in td.PROVIDERS}) for k, v in team.items()}
     plain = dict(settings, models={p: "" for p in td.PROVIDERS})
     return {
-        "team": team, "settings": settings, "order": td.ROLE_ORDER, "limits": td.LIMITS,
-        "info": td.ROLE_INFO, "prompts": td.ROLE_PROMPTS, "providers": td.PROVIDERS, "labels": td.PROVIDER_LABELS,
+        "team": team, "settings": settings, "order": td.order(team), "builtin": td.ROLE_ORDER, "limits": td.LIMITS,
+        "prompts": td.ROLE_PROMPTS, "providers": td.PROVIDERS, "labels": td.PROVIDER_LABELS,
+        "phases": td.PHASES, "when": td.MEETING_WHEN, "styles": td.MEETING_STYLES, "max_custom": td.MAX_CUSTOM,
+        "max_meetings": td.MAX_MEETINGS, "plan": td.plan_count(team, settings),
         # what each member actually uses now, and what a blank box would mean
-        "models": {k: {p: td.resolve_model(team, settings, k, p, env) for p in td.PROVIDERS} for k in td.ROLE_ORDER},
-        "member_defaults": {k: {p: td.resolve_model(blank, settings, k, p, env) for p in td.PROVIDERS} for k in td.ROLE_ORDER},
+        "models": {k: {p: td.resolve_model(team, settings, k, p, env) for p in td.PROVIDERS} for k in team},
+        "member_defaults": {k: {p: td.resolve_model(blank, settings, k, p, env) for p in td.PROVIDERS} for k in team},
         "team_defaults": {p: td.resolve_model(blank, plain, "reviewer", p, env) for p in td.PROVIDERS},
         "keys": key_status(),
         "prices": {m: td.price_of(settings, m) for m in sorted(
-            {td.resolve_model(team, settings, k, p, env) for k in td.ROLE_ORDER for p in td.PROVIDERS} | set(td.DEFAULT_PRICES))},
+            {td.resolve_model(team, settings, k, p, env) for k in team for p in td.PROVIDERS} | set(td.DEFAULT_PRICES))},
     }
 
 
@@ -466,7 +550,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "The request could not be read."}, 400)
         if path == "/api/start":
             try:
-                return self._json({"message": start_studio(body.get("budget"))})
+                return self._json({"message": start_studio(body.get("budget"), str(body.get("resume") or ""))})
             except (TypeError, ValueError):
                 return self._json({"error": "The budget must be a number."}, 400)
         if path == "/api/key":
@@ -480,6 +564,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"message": request_stop()})
         if path == "/api/kill":
             return self._json({"message": force_stop()})
+        if path == "/api/ask":
+            try:
+                ask_boss(body.get("text"))
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json({"message": ""})
         if path == "/api/orders":
             text = str(body.get("text", ""))[:20000]
             ORDERS.write_text(text, encoding="utf-8")
@@ -491,11 +581,11 @@ class Handler(BaseHTTPRequestHandler):
             if role not in team:
                 return self._json({"error": "Unknown role."}, 400)
             if role == settings["lead"] and not body.get("enabled", True):
-                return self._json({"error": f"The {td.ROLE_INFO[role]['title']} picks the task and cannot be switched off. "
+                return self._json({"error": f"The {team[role]['title']} picks the task and cannot be switched off. "
                                             "Choose another lead in Team setup first."}, 400)
             team[role]["enabled"] = bool(body.get("enabled", True))
             td.save_config(CONFIG_PATH, team, settings)
-            return self._json({"message": f"{td.ROLE_INFO[role]['title']} switched {'on' if team[role]['enabled'] else 'off'}. "
+            return self._json({"message": f"{team[role]['title']} switched {'on' if team[role]['enabled'] else 'off'}. "
                                           "It applies from the next step."})
         if path == "/api/config":
             try:
@@ -505,6 +595,10 @@ class Handler(BaseHTTPRequestHandler):
             td.save_config(CONFIG_PATH, team, settings)
             return self._json({"message": "Team setup saved. On/off applies from the next step; the rest from the next night shift.",
                                "config": config_payload()})
+        if path == "/api/plan":
+            team, settings = td.normalise(body)
+            return self._json({"steps": td.plan_count(team, settings),
+                               "meetings": [td.meeting_calls(team, m) for m in settings["meetings"]]})
         if path == "/api/config/reset":
             team, settings = td.normalise({})
             td.save_config(CONFIG_PATH, team, settings)
@@ -595,6 +689,45 @@ PAGE = r"""<!DOCTYPE html>
   .drawer label.block { display:block; color:var(--dim); margin:12px 0 4px; }
   .drawer input[type=text] { width:100%; }
   .tag { font-size:11px; color:var(--trouble); margin-left:6px; }
+  .meet { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:10px; }
+  .meet .field { grid-template-columns: 150px minmax(0,1fr); margin-bottom:6px; }
+  .live-talk { grid-template-columns: minmax(0,1.3fr) minmax(0,1fr); }
+  @media (max-width: 1000px) { .live-talk { grid-template-columns: 1fr; } }
+  .chat { display:flex; flex-direction:column; }
+  .chat-log { flex:1; min-height:220px; max-height:420px; overflow:auto; display:flex; flex-direction:column; gap:8px; padding:4px 2px 8px; }
+  .bubble { max-width:88%; padding:8px 11px; border-radius:10px; white-space:pre-wrap; word-break:break-word; font-size:13px; line-height:1.5; }
+  .bubble.user { align-self:flex-end; background:#1f4f8a; border:1px solid #2c66ad; }
+  .bubble.boss { align-self:flex-start; background:var(--panel2); border:1px solid var(--line); }
+  .bubble.error { border-color:var(--fail); }
+  .bubble .who { display:block; font-size:11px; color:var(--dim); margin-bottom:3px; }
+  .bubble.thinking { color:var(--dim); font-style:italic; }
+  .chat-input { display:flex; gap:8px; align-items:flex-end; }
+  .chat-input textarea { min-height:52px; height:52px; }
+  .org { overflow-x:auto; padding:6px 0 18px; }
+  .org ul { display:flex; justify-content:center; padding:22px 0 0; margin:0; position:relative; list-style:none; }
+  .org li { position:relative; padding:22px 6px 0; display:flex; flex-direction:column; align-items:center; }
+  .org li::before, .org li::after { content:""; position:absolute; top:0; right:50%; width:50%; height:22px; border-top:2px solid #3a4150; }
+  .org li::after { right:auto; left:50%; border-left:2px solid #3a4150; }
+  .org li:only-child::before, .org li:only-child::after { display:none; }
+  .org li:only-child { padding-top:0; }
+  .org li:first-child::before, .org li:last-child::after { border:0 none; }
+  .org li:last-child::before { border-right:2px solid #3a4150; border-radius:0 8px 0 0; }
+  .org li:first-child::after { border-radius:8px 0 0 0; }
+  .org ul ul::before { content:""; position:absolute; top:0; left:50%; height:22px; border-left:2px solid #3a4150; }
+  .org > ul { padding-top:0; }
+  .node { background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:9px 11px; min-width:150px; max-width:200px; text-align:left;
+          cursor:pointer; transition:border-color .15s, transform .15s; }
+  .node:hover { border-color:var(--work); transform:translateY(-1px); }
+  .node.you { cursor:default; text-align:center; min-width:90px; background:#1f2a3a; border-color:#2c66ad; }
+  .node.lead { border-color:#c9a227; box-shadow:0 0 0 1px rgba(201,162,39,.25); }
+  .node.custom { border-color:var(--skip); }
+  .node.off { opacity:.45; border-style:dashed; }
+  .node .t { font-weight:600; font-size:13px; }
+  .node .d { font-size:11px; color:var(--dim); margin-top:2px; line-height:1.35; }
+  .node .chips { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
+  .chip { font-size:10.5px; padding:1px 6px; border-radius:99px; background:var(--panel2); border:1px solid var(--line); color:var(--dim); white-space:nowrap; }
+  .chip.gold { color:#e3c35a; border-color:#6b5a1f; } .chip.blue { color:#8cbcff; border-color:#2c4f80; } .chip.violet { color:#b9a3f0; border-color:#4b3b80; }
+  .report { max-height:420px; overflow:auto; white-space:pre-wrap; font-size:13px; line-height:1.55; }
   select, input[type=number], input[type=text] { font:inherit; color:var(--text); background:#0f1115; border:1px solid var(--line); border-radius:6px; padding:4px 6px; }
   table { width:100%; border-collapse:collapse; }
   td, th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:middle; }
@@ -633,6 +766,7 @@ PAGE = r"""<!DOCTYPE html>
   <button data-tab="live" class="on">Live</button>
   <button data-tab="setup">Team setup</button>
   <button data-tab="runs">Runs</button>
+  <button data-tab="reports">Reports</button>
 </nav>
 <div id="banner" class="banner"></div>
 
@@ -650,6 +784,21 @@ PAGE = r"""<!DOCTYPE html>
       <h2>Orders for the team</h2>
       <textarea id="orders" placeholder="Tell the boss what to work on next. Leave empty to work the roadmap's next task."></textarea>
       <div class="row" style="margin-top:6px"><button id="ordersBtn">Save orders</button><span class="muted" id="ordersNote"></span></div>
+    </section>
+  </div>
+  <div class="grid live-talk" style="margin-bottom:14px">
+    <section>
+      <h2>The boss's report to you <span class="muted" id="reportRun" style="text-transform:none;letter-spacing:0"></span></h2>
+      <div id="report" class="report muted">No report yet. The boss reports at the end of every night shift.</div>
+    </section>
+    <section class="chat">
+      <h2>Ask the boss</h2>
+      <div id="chatLog" class="chat-log"></div>
+      <div class="chat-input">
+        <textarea id="chatText" placeholder="Ask about the team, or give the boss an instruction. Enter sends; Shift+Enter is a new line."></textarea>
+        <button id="chatSend" class="primary">Send</button>
+      </div>
+      <div class="muted" style="font-size:11.5px;margin-top:4px">Each question is one AI call by the boss's model. What you tell it here, it remembers at the next night shift.</div>
     </section>
   </div>
   <div class="grid live-main">
@@ -670,7 +819,7 @@ PAGE = r"""<!DOCTYPE html>
   </div>
   <div class="grid live-bottom">
     <section>
-      <h2>Latest meeting relay</h2>
+      <h2>Latest meeting minutes</h2>
       <pre id="relay" class="log"></pre>
     </section>
     <section>
@@ -703,16 +852,11 @@ PAGE = r"""<!DOCTYPE html>
       <div class="field"><label for="fix">Bug-fix rounds</label>
         <select id="fix"><option value="0">0: no fix round</option><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
         <div class="hint">After the first build, how many times the archivist can send bugs back to the programmer.</div></div>
-      <div class="field"><label for="host">Meeting host</label><select id="host"></select></div>
-      <div class="field"><label for="style">Meeting style</label>
-        <select id="style">
-          <option value="round_table">Round table: the host asks each member a question, they answer, the host relays</option>
-          <option value="check_in">Quick check-in: the host reads the work and relays (one call)</option>
-        </select></div>
-      <div class="field"><label>When to meet</label>
-        <div class="checks"><label><input type="checkbox" id="mPlan"> After planning</label><label><input type="checkbox" id="mBuild"> After the build</label></div></div>
-      <div class="field"><label>Who attends</label><div class="checks" id="attendees"></div>
-        <div class="hint">Tick nobody to invite everyone who is switched on.</div></div>
+      <h2 style="margin-top:18px">Meetings</h2>
+      <div class="muted" style="margin-bottom:8px">The host opens with a question for each attendee. The recorder (the archivist by default)
+        writes minutes with precise conclusions for each member's area and sends them out; then the meeting reconvenes on the minutes.</div>
+      <div id="meetings"></div>
+      <div class="row" style="margin:6px 0 4px"><button id="addMeeting">Add a meeting</button></div>
       <h2 style="margin-top:18px">Models and reliability</h2>
       <div class="field"><label for="mAnthropic">Claude model</label><input type="text" id="mAnthropic" class="wide">
         <div class="hint">Used by every member unless it has its own. Leave empty for the default shown in grey.</div></div>
@@ -735,9 +879,11 @@ PAGE = r"""<!DOCTYPE html>
       <div class="field"><label for="handoff">HANDOFF.md read by everyone</label><input type="number" id="handoff" min="2000" max="200000" step="1000" style="width:110px">
         <div class="hint">Characters. More gives the team more history and costs more per call.</div></div>
       <div class="field"><label for="words">Longest meeting answer (words)</label><input type="number" id="words" min="30" max="500" style="width:90px"></div>
-      <div class="field"><label for="bullets">Most bullets in a relay</label><input type="number" id="bullets" min="3" max="30" style="width:90px"></div>
+      <div class="field"><label for="bullets">Most conclusions per member in minutes</label><input type="number" id="bullets" min="3" max="30" style="width:90px"></div>
       <div class="field"><label for="refresh">Dashboard refresh (seconds)</label><input type="number" id="refresh" min="1" max="30" style="width:90px"></div>
       <h2 style="margin-top:18px">Members</h2>
+      <div class="row" style="margin-bottom:8px"><button id="addMember">Add a member</button>
+        <span class="muted">Edit any member's name, job and instructions with Edit. Members you add can be deleted.</span></div>
       <div style="overflow:auto"><table>
         <thead><tr><th>Member</th><th>On</th><th>Reports to</th><th>1st choice</th><th>2nd</th><th>3rd</th><th>4th</th><th>Memory (runs)</th><th>Budget per shift ($)</th><th>Budget per shift (tokens)</th><th>Instructions and models</th></tr></thead>
         <tbody id="members"></tbody>
@@ -749,14 +895,20 @@ PAGE = r"""<!DOCTYPE html>
       </div>
     </section>
     <section>
-      <h2>Hierarchy</h2>
-      <div id="tree" class="tree"></div>
-      <h2 style="margin-top:18px">Cost of one night shift</h2>
+      <h2>Cost of one night shift</h2>
       <div id="cost"></div>
       <h2 style="margin-top:18px">Models</h2>
       <div id="models" class="muted" style="font-size:12.5px"></div>
     </section>
   </div>
+  <section style="margin-top:14px">
+    <h2>Hierarchy <span class="muted" style="text-transform:none;letter-spacing:0">· click a member to edit it · changes show here before you save</span></h2>
+    <div id="tree" class="org"></div>
+    <div class="row muted" style="font-size:11.5px;gap:14px">
+      <span><span class="chip gold">★ picks the task</span> reports to you</span><span><span class="chip blue">hosts</span> asks in a meeting</span>
+      <span><span class="chip violet">records</span> writes the minutes</span><span>dashed = switched off</span><span>violet border = a member you added</span>
+    </div>
+  </section>
 </div>
 
 <div id="tab-runs" class="tab">
@@ -764,6 +916,13 @@ PAGE = r"""<!DOCTYPE html>
     <h2>Recent night shifts</h2>
     <table><thead><tr><th>Run</th><th>State</th><th>Task</th><th>Steps</th><th>Spent</th><th>Boss verdict</th><th>Pull request</th><th></th></tr></thead>
     <tbody id="runs"></tbody></table>
+  </section>
+</div>
+
+<div id="tab-reports" class="tab">
+  <section>
+    <h2>Every report from the boss</h2>
+    <table><thead><tr><th>Run</th><th>State</th><th>Task</th><th>Spent</th><th></th></tr></thead><tbody id="reports"></tbody></table>
   </section>
 </div>
 
@@ -860,12 +1019,15 @@ function stepRow(s, run) {
   const li = el("li", s.status === "running" ? "running" : "");
   const mid = el("div");
   mid.append(el("div", "", s.title));
-  const money = (s.tokens_in || s.tokens_out) ? ((s.tokens_in + s.tokens_out).toLocaleString() + " tokens" + (s.cost != null ? " · $" + s.cost.toFixed(4) : "")) : "";
+  const approx = s.estimated ? "~" : "";
+  const money = (s.tokens_in || s.tokens_out) ? (approx + (s.tokens_in + s.tokens_out).toLocaleString() + " tokens" + (s.cost != null ? " · " + approx + "$" + s.cost.toFixed(4) : "")) : "";
   const meta = [s.status, s.provider || "", s.started ? clock(s.started) : "", s.started ? dur(s.started, s.ended) : "", money].filter(Boolean).join(" · ");
   mid.append(el("div", "meta", meta));
   li.append(el("span", "n", s.n), el("span", "dot " + s.status), mid);
-  if (s.file) { const b = el("button", "link", "View"); b.onclick = () => showFile(run, s.file, s.title); li.append(b); }
-  else li.append(el("span"));
+  const acts = el("span");
+  if (s.prompt) { const b = el("button", "link", "Instructions"); b.title = "What this member was asked"; b.onclick = () => showFile(run, s.prompt, "Instructions: " + s.title); acts.append(b); }
+  if (s.file) { const b = el("button", "link", "Output"); b.onclick = () => showFile(run, s.file, s.title); acts.append(b); }
+  li.append(acts);
   return li;
 }
 
@@ -957,8 +1119,43 @@ function render() {
     }
   }
 
-  // relay
+  // minutes
   if (changed("relay", S.relay)) $("relay").textContent = S.relay || "No meeting yet in this run.";
+  // chat
+  if (changed("chat", [S.chat.length, S.chat_pending, S.chat_error, (S.chat[S.chat.length - 1] || {}).id])) {
+    const log = $("chatLog"); log.replaceChildren();
+    if (!S.chat.length) log.append(el("div", "muted", "Ask the boss anything: what the team is doing, why a step failed, what is next."));
+    for (const m of S.chat) {
+      const b = el("div", "bubble " + (m.role === "user" ? "user" : "boss") + (m.error ? " error" : ""));
+      const who = m.role === "user" ? "You · " + clock(m.time)
+        : (m.who || "Boss") + " · " + clock(m.time) + (m.provider ? " · " + m.provider.split(" ")[0] : "") +
+          (m.tokens ? " · " + (m.estimated ? "~" : "") + m.tokens.toLocaleString() + " tokens" : "") +
+          (m.cost != null ? " · " + (m.estimated ? "~" : "") + "$" + m.cost.toFixed(4) : "");
+      b.append(el("span", "who", who), document.createTextNode(m.text || ""));
+      log.append(b);
+    }
+    if (S.chat_pending) log.append(el("div", "bubble boss thinking", "The boss is looking into it..."));
+    if (S.chat_error) log.append(el("div", "bubble boss error", S.chat_error));
+    log.scrollTop = log.scrollHeight;
+    $("chatSend").disabled = S.chat_pending;
+  }
+  // the boss's report
+  if (changed("report", S.report)) {
+    $("report").textContent = S.report ? S.report.text : "No report yet. The boss reports at the end of every night shift.";
+    $("report").className = "report" + (S.report ? "" : " muted");
+    $("reportRun").textContent = S.report ? "· run " + S.report.run : "";
+  }
+  // reports tab
+  if (changed("reports", S.runs.map((r) => [r.name, r.has_report, r.status]))) {
+    const body = $("reports"); body.replaceChildren();
+    for (const r of S.runs.filter((x) => x.has_report)) {
+      const tr = el("tr"); const open = el("td"); const b = el("button", "link", "Read"); b.onclick = () => showFile(r.name, "boss_report.md", "Report for run " + r.name); open.append(b);
+      const st = el("td"); st.append(el("span", "pill " + r.status, STATUS_WORDS[r.status] || r.status));
+      tr.append(el("td", "", r.name), st, el("td", "", r.task || ""), el("td", "money", r.spent ? "$" + r.spent.toFixed(2) : ""), open);
+      body.append(tr);
+    }
+    if (!body.children.length) body.append(el("tr", "", "No reports yet."));
+  }
 
   // filter and activity (keeps scroll unless you are at the bottom)
   const f = $("filter");
@@ -989,53 +1186,54 @@ function render() {
 }
 
 /* ---------------- team setup (drawn once, never by polling) ---------------- */
-function roleTitle(k) { return CFG.info[k].title; }
+function roleTitle(k) { return CFG.team[k] ? CFG.team[k].title : k; }
 function options(sel, items, value) {
   sel.replaceChildren(); for (const [v, t] of items) sel.append(new Option(t, v)); sel.value = value;
 }
+function roleItems() { return CFG.order.map((k) => [k, roleTitle(k)]); }
 async function loadSetup() {
   CFG = await api("/api/config");
   drawSetup();
 }
 function drawSetup() {
+  CFG.order = CFG.builtin.filter((k) => CFG.team[k]).concat(Object.keys(CFG.team).filter((k) => !CFG.builtin.includes(k)));
   const t = CFG.team, s = CFG.settings, order = CFG.order;
-  const roleItems = order.map((k) => [k, roleTitle(k)]);
-  options($("lead"), roleItems, s.lead);
+  options($("lead"), roleItems(), s.lead);
   $("reach").value = String(s.report_reach >= 4 ? 9 : s.report_reach);
   $("fix").value = String(s.fix_rounds);
-  options($("host"), roleItems, s.meetings.host);
-  $("style").value = s.meetings.style;
-  $("mPlan").checked = s.meetings.after_planning; $("mBuild").checked = s.meetings.after_build;
   for (const [id, p] of [["mAnthropic", "anthropic"], ["mOpenai", "openai"], ["mGemini", "gemini"], ["mMistral", "mistral"]]) {
     $(id).value = s.models[p] || ""; $(id).placeholder = CFG.team_defaults[p];
   }
   options($("retries"), [1, 2, 3, 4, 5].map((n) => [String(n), String(n)]), String(s.retries));
   $("delay").value = s.retry_delay; $("openPr").value = s.open_pr ? "1" : "0"; $("handoff").value = s.handoff_chars;
   $("words").value = s.answer_words; $("bullets").value = s.relay_bullets; $("refresh").value = s.refresh_seconds;
-  const att = $("attendees"); att.replaceChildren();
-  for (const k of order) { const l = el("label"); const c = el("input"); c.type = "checkbox"; c.value = k; c.checked = s.meetings.attendees.includes(k); c.onchange = preview; l.append(c, roleTitle(k)); att.append(l); }
+  drawMeetings();
+  // members
   const body = $("members"); body.replaceChildren();
   const provItems = CFG.providers.map((p) => [p, CFG.labels[p]]);
   for (const k of order) {
     const tr = el("tr"); tr.dataset.key = k;
     const on = el("input"); on.type = "checkbox"; on.checked = t[k].enabled; on.className = "on";
-    const rep = el("select", "rep"); options(rep, [["", "nobody (top)"], ...roleItems.filter(([v]) => v !== k)], t[k].reports_to || "");
-    const cells = [el("td", "", roleTitle(k)), el("td"), el("td")];
+    const rep = el("select", "rep"); options(rep, [["", "the user (top)"], ...roleItems().filter(([v]) => v !== k)], t[k].reports_to || "");
+    const name = el("td"); name.append(el("div", "", roleTitle(k)));
+    if (t[k].custom) name.append(el("div", "muted", "yours · " + (CFG.phases[t[k].phase] || "").split(":")[0]));
+    const cells = [name, el("td"), el("td")];
     cells[1].append(on); cells[2].append(rep);
     tr.append(...cells);
     for (let i = 0; i < CFG.providers.length; i++) { const sel = el("select", "prov"); options(sel, provItems, t[k].providers[i]); const td = el("td"); td.append(sel); tr.append(td); }
     const mem = el("input"); mem.type = "number"; mem.min = 0; mem.max = 50; mem.value = t[k].memory_runs; mem.className = "mem"; mem.style.width = "64px";
-    const td = el("td"); td.append(mem); tr.append(td);
+    const tdm = el("td"); tdm.append(mem); tr.append(tdm);
     const bu = el("input"); bu.type = "number"; bu.min = 0; bu.step = "0.1"; bu.value = t[k].budget_usd || ""; bu.placeholder = "no limit"; bu.className = "bud"; bu.style.width = "86px";
     const bt = el("input"); bt.type = "number"; bt.min = 0; bt.step = "1000"; bt.value = t[k].budget_tokens || ""; bt.placeholder = "no limit"; bt.className = "tok"; bt.style.width = "100px";
     const tdb = el("td"); tdb.append(bu); const tdt = el("td"); tdt.append(bt); tr.append(tdb, tdt);
     const edit = el("td"); const eb = el("button", "link", "Edit"); eb.onclick = () => editMember(k); edit.append(eb);
-    const custom = t[k].goal || t[k].backstory || t[k].orders || CFG.providers.some((p) => t[k].models[p]);
-    if (custom) edit.append(el("span", "tag", "custom"));
+    if (t[k].custom) { const db = el("button", "link", "Delete"); db.style.color = "var(--fail)"; db.onclick = () => deleteMember(k); edit.append(db); }
+    if (!t[k].custom && (t[k].goal || t[k].backstory || t[k].orders || CFG.providers.some((p) => t[k].models[p]))) edit.append(el("span", "tag", "custom"));
     tr.append(edit);
     body.append(tr);
   }
-  // API keys
+  $("addMember").disabled = order.filter((k) => t[k].custom).length >= CFG.max_custom;
+  // keys
   const keys = $("keys"); keys.replaceChildren();
   for (const p of CFG.providers) {
     const tr = el("tr"); const input = el("input"); input.type = "password"; input.placeholder = "paste a new " + CFG.labels[p] + " key"; input.style.width = "100%";
@@ -1059,10 +1257,39 @@ function drawSetup() {
     const ta = el("td"); ta.append(a); const tb = el("td"); tb.append(b);
     tr.append(el("td", "", model), ta, tb); prices.append(tr);
   }
-  const lines = CFG.order.map((k) => roleTitle(k) + ": " + t[k].providers.map((p) => CFG.labels[p] + " " + CFG.models[k][p]).join(" → "));
+  const lines = order.map((k) => roleTitle(k) + ": " + t[k].providers.map((p) => CFG.labels[p] + " " + CFG.models[k][p]).join(" → "));
   $("models").replaceChildren(...lines.map((l) => el("div", "", l)));
-  for (const n of document.querySelectorAll("#tab-setup select, #tab-setup input")) n.addEventListener("change", preview);
+  for (const n of document.querySelectorAll("#tab-setup select, #tab-setup input, #tab-setup textarea")) { n.removeEventListener("change", preview); n.addEventListener("change", preview); }
   preview();
+}
+function drawMeetings() {
+  const box = $("meetings"); box.replaceChildren();
+  const s = CFG.settings;
+  s.meetings.forEach((m, i) => {
+    const card = el("div", "meet"); card.dataset.i = i;
+    const head = el("div", "row");
+    const name = el("input"); name.type = "text"; name.value = m.name; name.className = "m-name"; name.style.flex = "1"; name.maxLength = 60;
+    const onL = el("label", "row"); const on = el("input"); on.type = "checkbox"; on.checked = m.enabled; on.className = "m-on"; onL.append(on, el("span", "", "held"));
+    const calls = el("span", "muted m-calls");
+    const del = el("button", "link", "Remove"); del.style.color = "var(--fail)";
+    del.onclick = () => { syncFromForm(); CFG.settings.meetings.splice(i, 1); drawSetup(); };
+    head.append(name, onL, calls, del);
+    card.append(head);
+    const field = (label, node) => { const f = el("div", "field"); f.append(el("label", "", label), node); card.append(f); return node; };
+    const when = el("select", "m-when"); options(when, Object.entries(CFG.when), m.when); field("When", when);
+    const host = el("select", "m-host"); options(host, roleItems(), m.host); field("Host (asks)", host);
+    const rec = el("select", "m-rec"); options(rec, [["", "nobody: the host records"], ...roleItems()], m.recorder || ""); field("Recorder (minutes)", rec);
+    const style = el("select", "m-style"); options(style, Object.entries(CFG.styles), m.style); field("Structure", style);
+    const recon = el("select", "m-recon"); options(recon, [["0", "no: minutes are final"], ["1", "once"], ["2", "twice"]], String(m.reconvene)); field("Reconvene on the minutes", recon);
+    const att = el("div", "checks m-att");
+    for (const k of CFG.order) { const l = el("label"); const c = el("input"); c.type = "checkbox"; c.value = k; c.checked = m.attendees.includes(k); l.append(c, roleTitle(k)); att.append(l); }
+    field("Who attends (none ticked = everyone)", att);
+    const agenda = el("textarea"); agenda.className = "m-agenda"; agenda.value = m.agenda || ""; agenda.maxLength = 1500; agenda.style.minHeight = "54px";
+    agenda.placeholder = "Agenda, for example: risks in tonight's change; what each member does next.";
+    field("Agenda", agenda);
+    box.append(card);
+  });
+  $("addMeeting").disabled = s.meetings.length >= CFG.max_meetings;
 }
 function drawKeys() {
   for (const td of document.querySelectorAll(".keystate")) {
@@ -1076,14 +1303,17 @@ function collect() {
     const provs = [...tr.querySelectorAll(".prov")].map((s) => s.value);
     const ordered = []; for (const p of provs.concat(CFG.providers)) if (!ordered.includes(p)) ordered.push(p);
     const k = tr.dataset.key, saved = CFG.team[k];
-    roles[k] = {enabled: tr.querySelector(".on").checked, reports_to: tr.querySelector(".rep").value || null,
+    roles[k] = Object.assign({}, saved, {enabled: tr.querySelector(".on").checked, reports_to: tr.querySelector(".rep").value || null,
                 providers: ordered, memory_runs: Number(tr.querySelector(".mem").value || 0),
-                models: saved.models, goal: saved.goal, backstory: saved.backstory, orders: saved.orders,
-                budget_usd: Number(tr.querySelector(".bud").value || 0), budget_tokens: Number(tr.querySelector(".tok").value || 0)};
+                budget_usd: Number(tr.querySelector(".bud").value || 0), budget_tokens: Number(tr.querySelector(".tok").value || 0)});
   }
-  const attendees = [...document.querySelectorAll("#attendees input:checked")].map((c) => c.value);
-  return {roles, settings: {lead: $("lead").value, report_reach: Number($("reach").value), fix_rounds: Number($("fix").value),
-          meetings: {host: $("host").value, style: $("style").value, after_planning: $("mPlan").checked, after_build: $("mBuild").checked, attendees},
+  for (const k of Object.keys(CFG.team)) if (!roles[k]) roles[k] = CFG.team[k];
+  const meetings = [...document.querySelectorAll("#meetings .meet")].map((c) => ({
+    name: c.querySelector(".m-name").value.trim(), enabled: c.querySelector(".m-on").checked, when: c.querySelector(".m-when").value,
+    host: c.querySelector(".m-host").value, recorder: c.querySelector(".m-rec").value, style: c.querySelector(".m-style").value,
+    reconvene: Number(c.querySelector(".m-recon").value), agenda: c.querySelector(".m-agenda").value.trim(),
+    attendees: [...c.querySelectorAll(".m-att input:checked")].map((x) => x.value)}));
+  return {roles, settings: {lead: $("lead").value, report_reach: Number($("reach").value), fix_rounds: Number($("fix").value), meetings,
           models: {anthropic: $("mAnthropic").value.trim(), openai: $("mOpenai").value.trim(), gemini: $("mGemini").value.trim(), mistral: $("mMistral").value.trim()},
           retries: Number($("retries").value), retry_delay: Number($("delay").value), open_pr: $("openPr").value === "1",
           handoff_chars: Number($("handoff").value), answer_words: Number($("words").value), relay_bullets: Number($("bullets").value),
@@ -1092,69 +1322,157 @@ function collect() {
           prices: Object.fromEntries([...document.querySelectorAll("#prices tr")].map((tr) =>
             [tr.dataset.model, [Number(tr.querySelector(".pin").value || 0), Number(tr.querySelector(".pout").value || 0)]]))}};
 }
+function syncFromForm() { const c = collect(); CFG.team = c.roles; CFG.settings = Object.assign(CFG.settings, c.settings); }
+let planTimer = null;
 function preview() {
   const c = collect(), roles = c.roles, s = c.settings;
-  const kids = (p) => CFG.order.filter((k) => (roles[k].reports_to || null) === p);
-  const box = $("tree"); box.replaceChildren();
-  const seen = new Set();
-  const walk = (k, depth) => {
-    if (seen.has(k)) return; seen.add(k);
-    const line = el("div", "", "  ".repeat(depth * 2) + (depth ? "└ " : "") + roleTitle(k) +
-      (k === s.lead ? "  ★ picks the task" : "") + (k === s.meetings.host ? "  ● hosts meetings" : "") + (roles[k].enabled ? "" : "  (off)"));
-    if (!roles[k].enabled) line.className = "muted";
-    box.append(line);
-    for (const kid of kids(k)) walk(kid, depth + 1);
-  };
-  for (const top of kids(null)) walk(top, 0);
-  const lost = CFG.order.filter((k) => !seen.has(k));
-  if (lost.length) box.append(el("div", "", "Reporting goes in a circle: " + lost.map(roleTitle).join(", ") + ". Give one of them a supervisor outside the circle, or nobody."));
-  // cost: same count as the studio's plan_count
-  const on = (k) => roles[k].enabled;
-  const att = (s.meetings.attendees.length ? s.meetings.attendees : CFG.order).filter((k) => k !== s.meetings.host && on(k));
-  const per = s.meetings.style === "round_table" ? 2 + att.length : 1;
-  const meetings = (s.meetings.after_planning ? 1 : 0) + (s.meetings.after_build ? 1 : 0);
-  const total = 1 + (s.lead === "manager" ? 0 : 1) + 4 + per * meetings + 4 + 3 * s.fix_rounds + 2;
-  $("cost").replaceChildren(
-    el("div", "", "Up to " + total + " AI calls per night shift (switched-off members are skipped)."),
-    el("div", "muted", "Meetings: " + per * meetings + " calls. Each fix round: 3 calls. Each call may also read project files."));
+  drawOrg(roles, s);
+  clearTimeout(planTimer);
+  planTimer = setTimeout(async () => {
+    try {
+      const d = await api("/api/plan", c);
+      CFG.plan = d.steps;
+      $("cost").replaceChildren(el("div", "", "Up to " + d.steps + " AI calls per night shift (switched-off members are skipped)."),
+        el("div", "muted", "Meetings: " + d.meetings.reduce((a, b) => a + b, 0) + " calls. Each fix round: 3 calls."));
+      document.querySelectorAll("#meetings .meet").forEach((card, i) => { const n = card.querySelector(".m-calls"); if (n) n.textContent = (d.meetings[i] || 0) + " calls"; });
+    } catch (e) {}
+  }, 250);
 }
-function editMember(k) {
-  const m = CFG.team[k], d = CFG.prompts[k];
-  const nodes = [el("p", "muted", CFG.info[k].does + " Leave a box empty to use the built-in text shown in grey.")];
-  const area = (label, value, placeholder) => {
-    const a = el("textarea"); a.value = value || ""; a.placeholder = placeholder; a.maxLength = 3000;
-    nodes.push(el("label", "block", label), a); return a;
+function drawOrg(roles, s) {
+  const order = CFG.order.filter((k) => roles[k]);
+  const kids = (p) => order.filter((k) => (roles[k].reports_to || null) === p);
+  const live = Object.fromEntries(((S && S.roles) || []).map((r) => [r.key, r.status]));
+  const seen = new Set();
+  const node = (k) => {
+    const r = roles[k];
+    const box = el("div", "node" + (k === s.lead ? " lead" : "") + (r.custom ? " custom" : "") + (r.enabled ? "" : " off"));
+    box.title = "Edit " + r.title;
+    box.onclick = () => editMember(k);
+    box.append(el("div", "t", r.title));
+    if (r.does || r.task) box.append(el("div", "d", (r.does || r.task).slice(0, 90)));
+    const chips = el("div", "chips");
+    if (k === s.lead) chips.append(el("span", "chip gold", "★ picks the task"));
+    const hosts = s.meetings.filter((m) => m.enabled && m.host === k).map((m) => m.name);
+    const recs = s.meetings.filter((m) => m.enabled && (m.recorder || m.host) === k).map((m) => m.name);
+    if (hosts.length) chips.append(el("span", "chip blue", "hosts " + hosts.length));
+    if (recs.length) chips.append(el("span", "chip violet", "records " + recs.length));
+    chips.append(el("span", "chip", r.providers.map((p) => CFG.labels[p]).slice(0, 2).join(" › ") + (r.providers.length > 2 ? " ›…" : "")));
+    if (r.budget_usd) chips.append(el("span", "chip", "$" + r.budget_usd + "/shift"));
+    if (live[k] && ["WORKING", "TROUBLE"].includes(live[k])) chips.append(el("span", "pill " + live[k], live[k]));
+    box.append(chips);
+    return box;
   };
-  const goal = area("Goal", m.goal, d.goal);
-  const story = area("Who it is (backstory)", m.backstory, d.backstory);
-  const orders = area("Standing orders: extra instructions added to every step it does", m.orders, "For example: keep answers short; always name the files you read.");
-  nodes.push(el("label", "block", "Models (empty = the default in grey)"));
-  const boxes = {};
-  for (const p of CFG.providers) {
-    const row = el("div", "field"); const input = el("input"); input.type = "text"; input.value = m.models[p] || "";
-    input.placeholder = CFG.member_defaults[k][p]; boxes[p] = input;
-    row.append(el("label", "", CFG.labels[p]), input); nodes.push(row);
+  const branch = (k) => {
+    if (seen.has(k)) return null;
+    seen.add(k);
+    const li = el("li"); li.append(node(k));
+    const children = kids(k).map(branch).filter(Boolean);
+    if (children.length) { const ul = el("ul"); ul.append(...children); li.append(ul); }
+    return li;
+  };
+  const rootUl = el("ul"); const you = el("li");
+  you.append(el("div", "node you", "You"));
+  const tops = kids(null).map(branch).filter(Boolean);
+  if (tops.length) { const ul = el("ul"); ul.append(...tops); you.append(ul); }
+  rootUl.append(you);
+  const box = $("tree"); box.replaceChildren(rootUl);
+  const lost = order.filter((k) => !seen.has(k));
+  if (lost.length) box.append(el("div", "muted", "Reporting goes in a circle: " + lost.map((k) => roles[k].title).join(", ") + ". Give one of them a supervisor outside the circle."));
+}
+function memberForm(m, isNew) {
+  const d = CFG.prompts[m.key] || {};
+  const nodes = [];
+  const input = (label, value, placeholder, max) => { const i = el("input"); i.type = "text"; i.value = value || ""; i.placeholder = placeholder || ""; i.maxLength = max || 80; nodes.push(el("label", "block", label), i); return i; };
+  const area = (label, value, placeholder) => { const a = el("textarea"); a.value = value || ""; a.placeholder = placeholder || ""; a.maxLength = 3000; nodes.push(el("label", "block", label), a); return a; };
+  const f = {};
+  f.title = input("Name", m.title, "for example: Lore Keeper", 60);
+  f.does = input("What it does (one line, shown in the dashboard)", m.does, "", 300);
+  if (m.custom) {
+    f.task = area("Its task every night shift", m.task, "for example: Check that new dialogue matches the characters and the story so far.");
+    const ph = el("select"); options(ph, Object.entries(CFG.phases), m.phase || "planning"); nodes.push(el("label", "block", "When it works"), ph); f.phase = ph;
   }
+  f.role_name = input("Role name the AI is given", m.role_name, d.role || m.title, 80);
+  f.goal = area("Goal", m.goal, d.goal || "Leave empty to use its task as the goal.");
+  f.backstory = area("Who it is (backstory)", m.backstory, d.backstory || "Leave empty for a plain description from its name.");
+  f.orders = area("Standing orders: extra instructions added to every step it does", m.orders, "For example: keep answers short; always name the files you read.");
+  nodes.push(el("label", "block", "Models (empty = the default in grey)"));
+  f.models = {};
+  for (const p of CFG.providers) {
+    const row = el("div", "field"); const box = el("input"); box.type = "text"; box.value = (m.models || {})[p] || "";
+    box.placeholder = (CFG.member_defaults[m.key] || CFG.team_defaults)[p]; f.models[p] = box;
+    row.append(el("label", "", CFG.labels[p]), box); nodes.push(row);
+  }
+  return {nodes, f};
+}
+function readForm(f, m) {
+  Object.assign(m, {title: f.title.value.trim() || m.title, does: f.does.value.trim(), role_name: f.role_name.value.trim(),
+    goal: f.goal.value.trim(), backstory: f.backstory.value.trim(), orders: f.orders.value.trim(),
+    models: Object.fromEntries(CFG.providers.map((p) => [p, f.models[p].value.trim()]))});
+  if (f.task) { m.task = f.task.value.trim(); m.phase = f.phase.value; }
+}
+async function saveAll(note, undo) {
+  try { const r = await api("/api/config", collectFromCFG()); CFG = r.config; drawSetup(); closeDrawer(); $("setupNote").textContent = r.message; drawn.team = null; poll(); }
+  catch (e) { if (undo) undo(); note.textContent = e.message; }
+}
+function collectFromCFG() { const c = collect(); c.roles = CFG.team; return c; }
+function editMember(k) {
+  syncFromForm();
+  const m = CFG.team[k]; m.key = k;
+  const before = JSON.parse(JSON.stringify(m));
+  const {nodes, f} = memberForm(m, false);
   const note = el("span", "muted");
   const save = el("button", "primary", "Save member");
-  save.onclick = async () => {
-    const before = JSON.parse(JSON.stringify(m));
-    Object.assign(m, {goal: goal.value.trim(), backstory: story.value.trim(), orders: orders.value.trim(),
-                      models: Object.fromEntries(CFG.providers.map((p) => [p, boxes[p].value.trim()]))});
-    try { const r = await api("/api/config", collect()); CFG = r.config; drawSetup(); closeDrawer(); $("setupNote").textContent = r.message; drawn.team = null; poll(); }
-    catch (e) { Object.assign(m, before); note.textContent = e.message; }
+  save.onclick = () => { readForm(f, m); saveAll(note, () => Object.assign(m, before)); };
+  const row = el("div", "row"); row.style.marginTop = "14px"; row.append(save);
+  if (!m.custom) {
+    const reset = el("button", "", "Back to built-in");
+    reset.onclick = () => { for (const x of ["does", "role_name", "goal", "backstory", "orders"]) f[x].value = ""; f.title.value = ""; for (const p of CFG.providers) f.models[p].value = ""; };
+    row.append(reset);
+  }
+  row.append(note); nodes.push(row);
+  openDrawer(m.title, [el("p", "muted", m.custom ? "A member you created." : "A built-in member. Leave a box empty to use the built-in text shown in grey."), ...nodes]);
+}
+function addMember() {
+  syncFromForm();
+  const m = {custom: true, title: "", does: "", task: "", phase: "planning", role_name: "", goal: "", backstory: "", orders: "",
+             models: {}, enabled: true, providers: CFG.providers.slice(), reports_to: "reviewer", memory_runs: 3, budget_usd: 0, budget_tokens: 0};
+  const {nodes, f} = memberForm(Object.assign({key: ""}, m), true);
+  const boss = el("select"); options(boss, roleItems(), "reviewer");
+  nodes.splice(4, 0, el("label", "block", "Reports to"), boss);
+  const note = el("span", "muted");
+  const save = el("button", "primary", "Add to the team");
+  save.onclick = () => {
+    readForm(f, m); m.reports_to = boss.value;
+    if (!m.title) { note.textContent = "Give the new member a name."; return; }
+    let key = "custom_" + (m.title.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 24) || "member"), n = 2;
+    const base = key; while (CFG.team[key]) key = base + "_" + (n++);
+    CFG.team[key] = m;
+    saveAll(note, () => { delete CFG.team[key]; });
   };
-  const reset = el("button", "", "Back to built-in");
-  reset.onclick = () => { goal.value = ""; story.value = ""; orders.value = ""; for (const p of CFG.providers) boxes[p].value = ""; };
-  const row = el("div", "row"); row.style.marginTop = "14px"; row.append(save, reset, note); nodes.push(row);
-  openDrawer(roleTitle(k), nodes);
+  const row = el("div", "row"); row.style.marginTop = "14px"; row.append(save, note); nodes.push(row);
+  openDrawer("Add a member", [el("p", "muted", "A new AI member. It works in the phase you choose, reports up the hierarchy, and can attend meetings."), ...nodes]);
+}
+function deleteMember(k) {
+  if (!confirm("Delete " + roleTitle(k) + " from the team?")) return;
+  syncFromForm();
+  const was = JSON.parse(JSON.stringify({team: CFG.team, meetings: CFG.settings.meetings, lead: CFG.settings.lead}));
+  delete CFG.team[k];
+  for (const x of Object.values(CFG.team)) if (x.reports_to === k) x.reports_to = "reviewer";
+  for (const m of CFG.settings.meetings) {
+    m.attendees = m.attendees.filter((a) => a !== k);
+    if (m.host === k) m.host = "visionary";
+    if (m.recorder === k) m.recorder = "archivist";
+  }
+  if (CFG.settings.lead === k) CFG.settings.lead = "reviewer";
+  drawSetup();
+  saveAll($("setupNote"), () => { CFG.team = was.team; CFG.settings.meetings = was.meetings; CFG.settings.lead = was.lead; drawSetup(); });
 }
 async function saveSetup() {
   try { const d = await api("/api/config", collect()); CFG = d.config; drawSetup(); $("setupNote").textContent = d.message; drawn.team = null; poll(); }
   catch (e) { $("setupNote").textContent = e.message; }
 }
 async function resetSetup() {
-  if (!confirm("Reset the whole team setup to the defaults?")) return;
+  if (!confirm("Reset the whole team setup to the defaults? Members you added are removed.")) return;
   const d = await api("/api/config/reset", {}); CFG = d.config; drawSetup(); $("setupNote").textContent = d.message; drawn.team = null; poll();
 }
 
@@ -1163,6 +1481,7 @@ for (const b of document.querySelectorAll("nav button")) b.onclick = () => {
   for (const x of document.querySelectorAll("nav button")) x.classList.toggle("on", x === b);
   for (const t of document.querySelectorAll(".tab")) t.classList.toggle("on", t.id === "tab-" + b.dataset.tab);
   if (b.dataset.tab === "setup") loadSetup();
+  if (b.dataset.tab === "live" || b.dataset.tab === "setup") drawn.team = null;
 };
 $("startBtn").onclick = () => {
   const nb = (S && S.next_budget) || {usd: 0, tokens: 0};
@@ -1171,16 +1490,24 @@ $("startBtn").onclick = () => {
   const f1 = el("div", "field"); f1.append(el("label", "", "Spend at most ($)"), usd);
   const f2 = el("div", "field"); f2.append(el("label", "", "Use at most (tokens)"), tok);
   const limited = S.roles.filter((r) => r.budget_usd || r.budget_tokens);
+  const nodes0 = [];
+  let cont = null;
+  if (S.resumable) {
+    cont = el("input"); cont.type = "checkbox"; cont.checked = true;
+    const lab = el("label", "row"); lab.append(cont, el("span", "", "Continue the unfinished night shift " + S.resumable.run + " (" + S.resumable.done + " finished steps are reused at no cost)"));
+    nodes0.push(lab, el("p", "muted", "Its task: " + (S.resumable.task || "not chosen yet") + ". Why it ended: " + (S.resumable.why || "unknown") + ". Untick to start fresh; the boss still reads its report."));
+  }
   const go = el("button", "primary", "Start the night shift");
-  go.onclick = async () => { closeDrawer(); await act("/api/start", {budget: {usd: Number(usd.value || 0), tokens: Number(tok.value || 0)}}); };
+  go.onclick = async () => { closeDrawer(); await act("/api/start", {budget: {usd: Number(usd.value || 0), tokens: Number(tok.value || 0)},
+                                                                     resume: cont && cont.checked ? S.resumable.run : ""}); };
   const row = el("div", "row"); row.append(go);
-  openDrawer("Start a night shift", [
+  openDrawer("Start a night shift", [...nodes0,
     el("p", "muted", "The night shift stops before its next step once it has spent this much. Leave empty for no limit. Your choice is remembered for next time."),
     f1, f2,
     el("h2", "", "Members with their own budget"),
     el("div", "muted", limited.length ? limited.map((r) => r.title + ": " + [r.budget_usd ? "$" + r.budget_usd : "", r.budget_tokens ? r.budget_tokens.toLocaleString() + " tokens" : ""].filter(Boolean).join(", ")).join(" · ") + ". A member over its budget is skipped; the team carries on."
       : "None. Set them in Team setup."),
-    el("p", "muted", "Up to " + (S.planned || "about 37") + " steps with the current setup. Each check happens before a step, so the last step can go slightly over."),
+    el("p", "muted", "Up to " + (CFG ? CFG.plan : (S.planned || "")) + " steps with the current setup. Each check happens before a step, so the last step can go slightly over."),
     row]);
 };
 $("stopBtn").onclick = () => act("/api/stop");
@@ -1196,6 +1523,21 @@ $("drawerClose").onclick = closeDrawer; $("drawerBack").onclick = closeDrawer;
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
 $("ordersBtn").onclick = async () => { const d = await act("/api/orders", {text: $("orders").value}); if (d) $("ordersNote").textContent = d.message; };
 $("saveSetup").onclick = saveSetup; $("resetSetup").onclick = resetSetup;
+$("addMember").onclick = addMember;
+async function sendChat() {
+  const text = $("chatText").value.trim();
+  if (!text) return;
+  try { await api("/api/ask", {text}); $("chatText").value = ""; drawn.chat = null; poll(); }
+  catch (e) { banner(e.message, true); }
+}
+$("chatSend").onclick = sendChat;
+$("chatText").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); } });
+$("addMeeting").onclick = () => {
+  syncFromForm();
+  CFG.settings.meetings.push({name: "New meeting", when: "after_planning", host: "visionary", recorder: "archivist", attendees: [],
+                              style: "round_table", reconvene: 1, agenda: "", enabled: true});
+  drawSetup();
+};
 window.addEventListener("pagehide", () => navigator.sendBeacon("/api/bye", "{}"));
 api("/api/orders").then((d) => { $("orders").value = d.text || ""; }).catch(() => {});
 let timer = null, every = 2;
