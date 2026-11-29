@@ -269,8 +269,25 @@ _llm_cache = {}
 # ---------------------------------------------------------------------------
 # 2. Helpers
 # ---------------------------------------------------------------------------
+STEP_LOG = None  # set in main(): the run folder's 00_steps.txt
+CONFIG_PATH = RUNS_DIR.parent / "studio_config.json"  # written by the dashboard: which roles are on
+
+
 def log(message):
-    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+    line = f"[{time.strftime('%H:%M:%S')}] {message}"
+    print(line, flush=True)
+    if STEP_LOG is not None:
+        with open(STEP_LOG, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+
+def role_enabled(stage):
+    """Read the dashboard's switch for this role. Read on every stage, so a switch can change during a run."""
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return bool(data.get("roles", {}).get(stage, True))
+    except (OSError, ValueError):
+        return True
 
 
 def get_llm(provider, model=None):
@@ -284,6 +301,9 @@ def get_llm(provider, model=None):
 def run_stage(stage, description, expected_output, inputs):
     """Run one role. Try its ranked providers in order; the next one takes over if one fails."""
     role = ROLES[stage]
+    if not role_enabled(stage):
+        log(f"{stage}: switched off in the dashboard, skipped")
+        return f"(Skipped: the {role['role']} is switched off in the dashboard for this run.)"
     failures = []
 
     for provider in ROLE_ROUTES[stage]:
@@ -503,6 +523,8 @@ def main():
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = RUNS_DIR / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
+    global STEP_LOG
+    STEP_LOG = run_dir / "00_steps.txt"
     today = datetime.now().strftime("%Y-%m-%d")
     directive = read_directive()
     context = build_context()
