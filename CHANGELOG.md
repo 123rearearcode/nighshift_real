@@ -174,6 +174,42 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.20 - 2026-11-29 - The roadmap rebuilt against the repo
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.19 (PR #121)
+- Type: patch (docs/roadmap.json only; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. The roadmap was checked against CHANGELOG.md (0.58.0–0.59.19), docs/BUGS.md and the user's live
+roadmap page (its newest edits, 28 Nov 2026 22:51 UTC, are already in the file, so the file was the base).
+
+### Added / Changed / Fixed / Removed
+- Windough 98 (p07, 0.59.0) and Laptops (p14, 0.59.1) were delivered on 28 Nov but still said "next" with forecast dates
+  in December: now done, with their real dates and gates.
+- The open game bugs from today's reviews (B80, B81, B82, B83, B89, B94–B100) are team tasks p06-19 to p06-30 in "Make the
+  latest build trustworthy".
+- New phase p16, the Night Shift studio (tooling, 0.59.3–0.59.19), so the project timeline shows that work; its open bugs
+  (B101–B104) are its items.
+- Every open item now has `who`: `team` (can be done by editing files and running the automated tests), `you` (needs the
+  user: a playtest, a look in game, an art approval or a decision) or `reserved` (the checker's 0.60.0). The night shift
+  will only pick `team` items. 21 team, 38 you, 1 reserved.
+- `about.checkedOn` 2026-11-29 and four correction notes.
+- The live roadmap page is synced after merge.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `docs/roadmap.json` | M | Phase states and dates, bug tasks, p16, who on every open item, about |
+| `project.godot` | M | Version 0.59.20 |
+| `README.md` | M | Title shows v0.59.20 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -I tools/check_project.py`: OK (16 phases, 130 items).
+- Not done: Godot run (nothing to run), the live page sync (after merge).
+
+
 ## 0.59.19 - 2026-11-29 - Night Shift dashboard: usage screen
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
