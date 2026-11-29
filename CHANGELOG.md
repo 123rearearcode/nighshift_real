@@ -142,6 +142,39 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.9 - 2026-11-29 - Night Shift dashboard: better browser detection and crash log
+
+- Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.8 (PR #108)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes)
+
+### Execution status
+Godot was not run. The browser search was tested with a fake install folder that has a Chrome version subfolder.
+The app window and the windowless launch were not run on the user's PC.
+
+### Added / Changed / Fixed / Removed
+- Edge and Chrome are also found in their version subfolders and on the PATH, not only in the install folder.
+- The dashboard logs which browser it will use, or that none was found, to `dashboard_log.txt`.
+- A crash is written to `dashboard_log.txt` with its traceback. Before, a crash with no console was silent.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/studio_dashboard.py` | M | Browser detection, browser log line, crash log |
+| `project.godot` | M | Version 0.59.9 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.9 |
+| `README.md` | M | Title shows v0.59.9 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile tools/studio/studio_dashboard.py`: OK.
+- Browser search: finds a Chrome version subfolder in a fake install (Windows-style paths).
+- Project checks: see CI.
+
+### Open decisions
+- Whether the windowless launch works on the user's PC is still to be confirmed.
+
+
 ## 0.59.8 - 2026-11-29 - Night Shift dashboard opens as an app window
 
 - Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC
