@@ -1,383 +1,370 @@
-"""Night Shift dashboard: a local web page to watch the studio's AI team and switch roles on or off.
+"""Night Shift dashboard: a local app window to watch the AI team, give it orders, and set how it works.
 
-Run it with the launcher, or: python tools/studio/studio_dashboard.py
-It serves a page at http://127.0.0.1:8765 and only listens on this PC.
+Start it with Night Shift Dashboard.bat, or: python tools/studio/studio_dashboard.py
+It serves a page at http://127.0.0.1:8765 (this PC only) and opens it as a Chrome (or Edge) app window.
 Standard library only. Model names are read from .env; API keys are never read or shown.
+
+A night shift started here runs as its own process: closing the dashboard does not stop it.
 """
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
-from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import team_defaults as td  # noqa: E402  (shared with the studio)
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-STUDIO_DIR = PROJECT_ROOT.parent                      # the folder that holds studio_runs and .env
-RUNS_DIR = Path(os.getenv("STUDIO_RUNS_DIR", STUDIO_DIR / "studio_runs"))
-CONFIG_PATH = RUNS_DIR.parent / "studio_config.json"  # same file the studio reads
+RUNS_DIR = Path(os.getenv("STUDIO_RUNS_DIR", PROJECT_ROOT.parent / "studio_runs"))
+STUDIO_DIR = RUNS_DIR.parent                          # same folder the studio uses
+CONFIG_PATH = STUDIO_DIR / "studio_config.json"
+STOP_FLAG = STUDIO_DIR / "stop_requested.flag"
+ORDERS = STUDIO_DIR / "daily_directives.txt"          # the studio reads this before the project's own file
+CONSOLE_LOG = STUDIO_DIR / "studio_console.log"       # everything the studio prints, for errors
+LOG_FILE = STUDIO_DIR / "dashboard_log.txt"
 ROADMAP = PROJECT_ROOT / "docs" / "roadmap.json"
 STUDIO_SCRIPT = Path(__file__).resolve().parent / "nightshift_studio.py"
 PORT = 8765
 PR_RE = re.compile(r"https://github\.com/\S+/pull/\d+")
-
-# key, title, output file, what it does, what it gets, provider order (same as ROLE_ROUTES in the studio)
-ROLES = [
-    ("manager", "Team Manager", "01_brief.md",
-     "Runs how the team works: picks one roadmap task and writes a short brief.",
-     "the directive and the project context, read from the repo",
-     ["gemini", "anthropic", "openai"]),
-    ("visionary", "Visionary", "02_visionary.md",
-     "Thinks ahead: up to three bold, outside-the-box ideas for the task's art and gameplay.",
-     "the Team Manager's brief",
-     ["openai", "gemini", "anthropic"]),
-    ("designer", "Gameplay Designer & Balancer", "03_design.md",
-     "Refines the brief with timings, values and checks. Adopts ideas only where the roadmap supports them.",
-     "the brief and the Visionary's ideas",
-     ["openai", "gemini", "anthropic"]),
-    ("art_director", "Art Bot", "04_art.md",
-     "Writes the art plan: what to draw or change and the visual rules.",
-     "the refined brief and the Visionary's ideas",
-     ["gemini", "openai", "anthropic"]),
-    ("art_polish", "Art Polish & Coherence", "05_art_polish.md",
-     "Checks the art plan against the art direction and flags clashes.",
-     "the art plan",
-     ["gemini", "anthropic", "openai"]),
-    ("programmer", "Programmer", "06_programmer_output.txt",
-     "Writes the code and the full file contents for each change.",
-     "the refined brief, the art notes and the file-output rules",
-     ["anthropic", "openai", "gemini"]),
-    ("bug_checker", "Bug Checker", "07_bugs.md",
-     "Reads the changes and reports real bugs with file and line.",
-     "the brief and the Programmer's output",
-     ["anthropic", "openai", "gemini"]),
-    ("performance", "Performance Tester", "08_performance.md",
-     "Judges the runtime cost: per-frame work, allocations, scene loads.",
-     "the Programmer's output",
-     ["openai", "gemini", "anthropic"]),
-    ("reviewer", "Boss Reviewer", "09_review.md",
-     "Reviews everything against the brief, the roadmap and the rules. APPROVE or REVISE.",
-     "the brief, the Programmer's output and the bug and performance findings",
-     ["anthropic", "openai", "gemini"]),
-    ("archivist", "Archivist & Antiquarian", "10_archive.md",
-     "Writes a plain record of the run: decisions, models used, verdict, one lesson.",
-     "every role's output",
-     ["anthropic", "gemini", "openai"]),
-]
-ROLE_KEYS = [r[0] for r in ROLES]
-TITLES = {r[0]: r[1] for r in ROLES}
+RUN_RE = re.compile(r"\d{8}-\d{6}")
+FILE_RE = re.compile(r"(\d\d_[a-z0-9_]+\.(md|txt)|archive\.md|00_steps\.txt)")
+ALIVE_SECONDS = 60                                    # the studio writes a heartbeat every 10 seconds
 
 MODEL_DEFAULTS = {
     "gemini": ("GEMINI_MODEL", "gemini/gemini-3.8-flash"),
     "openai": ("OPENAI_MODEL", "openai/gpt-5.6-terra"),
     "anthropic": ("ANTHROPIC_MODEL", "anthropic/claude-opus-5-5"),
 }
-# one role uses a different model for one provider (STAGE_MODELS in the studio)
 STAGE_OVERRIDES = {"programmer": ("anthropic", "PROGRAMMER_ANTHROPIC_MODEL", "anthropic/claude-sonnet-5-5")}
 
-
 SERVER = None
-LOG_FILE = STUDIO_DIR / "dashboard_log.txt"
-LAST_SEEN = None           # time of the last request from the page (it polls every 2 seconds)
-PAGE_GONE_SECONDS = 45     # no page for this long, and no night shift running, means the window is closed
+LAST_SEEN = None      # last poll from the page
+BYE_AT = None         # the page said it was closing
+LAUNCHED = {"at": 0.0, "proc": None}
 
 
+# ---------------------------------------------------------------- small helpers
 def say(message):
-    """Print when there is a console; always append to dashboard_log.txt (the app has no console window)."""
+    """Print when there is a console; always append to dashboard_log.txt."""
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}"
     if sys.stdout is not None:
-        print(message, flush=True)
+        try:
+            print(line, flush=True)
+        except OSError:
+            pass
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as handle:
-            handle.write(message + "\n")
+            handle.write(line + "\n")
     except OSError:
         pass
 
 
-def _on_exit(reason):
-    say(f"Process exiting: {reason}")
+def read_text(path, limit=None):
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[-limit:] if limit else text
 
 
-def shutdown_dashboard():
-    if STUDIO.running():
-        STUDIO.stop()
-    if SERVER is not None:
-        SERVER.shutdown()
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def read_env():
+    values = {}
+    for line in read_text(STUDIO_DIR / ".env").splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            name, value = line.split("=", 1)
+            values[name.strip()] = value.strip()
+    return values
+
+
+def model_for(role, provider):
+    env = read_env()
+    if role in STAGE_OVERRIDES and STAGE_OVERRIDES[role][0] == provider:
+        return env.get(STAGE_OVERRIDES[role][1]) or STAGE_OVERRIDES[role][2]
+    var, default = MODEL_DEFAULTS[provider]
+    return env.get(var) or default
 
 
 def find_app_browser():
-    """Edge or Chrome, which ship with Windows, can open a window with no tabs or address bar.
-
-    Checks the install folders (including the version subfolders Edge and Chrome use), then the PATH.
-    Returns the first match, or None."""
+    """Chrome first, then Edge: both can open a window with no tabs or address bar.
+    Checks the install folders (and the version subfolders they sometimes use), then the PATH."""
     roots = [os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
              os.environ.get("ProgramFiles", r"C:\Program Files"),
              os.environ.get("LOCALAPPDATA", "")]
-    # Chrome first, as the preferred window; Edge is the fallback (it ships with Windows)
-    installs = [r"Google\Chrome\Application", r"Microsoft\Edge\Application"]
-    for install in installs:
+    for install, exe in ((r"Google\Chrome\Application", "chrome.exe"), (r"Microsoft\Edge\Application", "msedge.exe")):
         for root in roots:
             if not root:
                 continue
             folder = Path(root, install)
-            direct = folder / ("chrome.exe" if "Chrome" in install else "msedge.exe")
-            if direct.exists():
-                return str(direct)
-            # Edge and Chrome sometimes keep the exe in a version subfolder
-            for match in sorted(folder.glob("*/" + direct.name), reverse=True) if folder.exists() else []:
-                return str(match)
-    for name in ("chrome.exe", "msedge.exe"):
-        found = shutil.which(name)
+            if (folder / exe).exists():
+                return str(folder / exe)
+            if folder.exists():
+                for match in sorted(folder.glob("*/" + exe), reverse=True):
+                    return str(match)
+    for exe in ("chrome.exe", "msedge.exe"):
+        found = shutil.which(exe)
         if found:
             return found
     return None
 
 
-# ---------------------------------------------------------------- data helpers
-def read_env():
-    values = {}
-    env = STUDIO_DIR / ".env"
-    if env.exists():
-        for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
-            if "=" in line and not line.lstrip().startswith("#"):
-                name, value = line.split("=", 1)
-                values[name.strip()] = value.strip()
-    return values
-
-
-def model_names():
-    env = read_env()
-    names = {p: env.get(var) or default for p, (var, default) in MODEL_DEFAULTS.items()}
-    return names
-
-
-def load_config():
-    try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-    roles = data.get("roles", {})
-    return {k: bool(roles.get(k, True)) for k in ROLE_KEYS}
-
-
-def save_config(roles):
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
-    tmp.write_text(json.dumps({"roles": roles}, indent=2), encoding="utf-8")
-    os.replace(tmp, CONFIG_PATH)
-
-
-def read_log(run):
-    path = run / "00_steps.txt"
-    if not path.exists():
-        return []
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return [line.rstrip() for line in text.splitlines() if line.strip()]
-
-
-def has_output(run, filename):
-    path = run / filename
-    return path.exists() and path.stat().st_size > 0
-
-
-def newest_run():
-    if not RUNS_DIR.exists():
-        return None
-    runs = [p for p in RUNS_DIR.iterdir() if p.is_dir()]
-    return max(runs, key=lambda p: p.name) if runs else None
+def open_window(url):
+    browser = find_app_browser()
+    say(f"App window browser: {browser or 'not found'}")
+    if browser:
+        profile = STUDIO_DIR / "dashboard_profile"  # its own profile keeps it a separate app window
+        subprocess.Popen([browser, f"--app={url}", "--window-size=1440,900",
+                          f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check"])
+    else:
+        webbrowser.open(url)
 
 
 def project_version():
-    try:
-        text = (PROJECT_ROOT / "project.godot").read_text(encoding="utf-8", errors="replace")
-        match = re.search(r'config/version="([^"]+)"', text)
-        return match.group(1) if match else "unknown"
-    except OSError:
-        return "unknown"
+    match = re.search(r'config/version="([^"]+)"', read_text(PROJECT_ROOT / "project.godot"))
+    return match.group(1) if match else "unknown"
+
+
+# ---------------------------------------------------------------- runs and progress
+def all_runs():
+    if not RUNS_DIR.exists():
+        return []
+    return sorted((p for p in RUNS_DIR.iterdir() if p.is_dir() and RUN_RE.fullmatch(p.name)),
+                  key=lambda p: p.name, reverse=True)
+
+
+def run_log(run):
+    return [line.rstrip() for line in read_text(run / "00_steps.txt").splitlines() if line.strip()]
+
+
+def run_status(state):
+    if not state:
+        return "none"
+    if state.get("status") == "running":
+        return "running" if time.time() - state.get("alive_at", 0) < ALIVE_SECONDS else "lost"
+    return state.get("status", "none")
 
 
 def macro_progress():
-    try:
-        data = json.loads(ROADMAP.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    data = read_json(ROADMAP)
+    if not data:
         return {"error": "docs/roadmap.json could not be read", "phases": [], "done": 0, "total": 0}
     phases, done_total, total = [], 0, 0
     for phase in sorted(data.get("phases", []), key=lambda p: p.get("order", 0)):
         items = phase.get("items", [])
         done = sum(1 for i in items if i.get("status") == "done")
-        open_titles = [i.get("title", "") for i in items if i.get("status") != "done"]
         phases.append({
-            "id": phase.get("id"),
-            "title": phase.get("title", ""),
-            "state": phase.get("state", ""),
-            "done": done,
-            "total": len(items),
-            "open": open_titles[:4] if phase.get("state") == "next" else [],
+            "title": phase.get("title", ""), "state": phase.get("state", ""), "done": done, "total": len(items),
+            "open": [i.get("title", "") for i in items if i.get("status") != "done"][:4] if phase.get("state") == "next" else [],
         })
         done_total += done
         total += len(items)
     return {"phases": phases, "done": done_total, "total": total}
 
 
-def list_runs(limit=10):
-    if not RUNS_DIR.exists():
-        return []
-    runs = sorted((p for p in RUNS_DIR.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)[:limit]
-    out = []
-    for run in runs:
-        verdict = ""
-        review = run / "09_review.md"
-        if review.exists():
-            head = review.read_text(encoding="utf-8", errors="replace")[:60].upper()
-            verdict = "APPROVE" if "APPROVE" in head else ("REVISE" if "REVISE" in head else "")
-        pr = ""
-        for line in read_log(run):
-            match = PR_RE.search(line)
-            if match:
-                pr = match.group(0)
-        out.append({
-            "name": run.name,
-            "verdict": verdict,
-            "pr": pr,
-            "finished": has_output(run, "10_archive.md"),
-        })
-    return out
-
-
-# ---------------------------------------------------------------- the studio process
-class StudioProcess:
-    def __init__(self):
-        self.proc = None
-        self.console = deque(maxlen=400)
-        self.lock = threading.Lock()
-
-    def running(self):
-        return self.proc is not None and self.proc.poll() is None
-
-    def start(self):
-        with self.lock:
-            if self.running():
-                return "The studio is already running."
-            env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
-            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            self.proc = subprocess.Popen(
-                [sys.executable, "-u", str(STUDIO_SCRIPT)],
-                cwd=str(PROJECT_ROOT), env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace", bufsize=1,
-                creationflags=flags,
-            )
-            threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
-            return "Started a night shift."
-
-    def _read(self, proc):
-        for line in proc.stdout:
-            self.console.append(line.rstrip())
-        self.console.append("(the studio has finished)")
-
-    def stop(self):
-        with self.lock:
-            if not self.running():
-                return "The studio is not running."
-            self.proc.terminate()
-            return "Stop requested. The run folder keeps what was finished."
-
-
-STUDIO = StudioProcess()
-
-
-# ---------------------------------------------------------------- state for the page
-def team_state(run, log, running):
-    models = model_names()
-    config = load_config()
-    finished = {}
-    for key, _, fname, _, _, _ in ROLES:
-        finished[key] = (run is not None and has_output(run, fname)) or any(
-            f"] {key}: switched off" in line for line in log)
-    first_open = next((k for k, *_ in ROLES if not finished[k]), None)
-    team = []
-    for index, (key, title, fname, what, gets, order) in enumerate(ROLES):
-        enabled = config[key]
-        my_lines = [line for line in log if f"] {key}:" in line]
-        last_line = my_lines[-1] if my_lines else ""
-        if finished[key]:
-            status = "SKIPPED" if any(f"] {key}: switched off" in l for l in log) else "DONE"
-        elif run is None:
-            status = "WAITING"
-        elif not enabled:
-            status = "OFF"
-        elif key == first_open:
-            if not running:
-                status = "STOPPED"
-            elif last_line and "failed" in last_line and "done via" not in last_line:
-                status = "TROUBLE"
-            else:
-                status = "WORKING"
-        else:
-            status = "WAITING"
-        waiting_for = None
-        if status == "WAITING" and index > 0:
-            waiting_for = next((TITLES[k] for k in reversed([r[0] for r in ROLES[:index]]) if not finished[k]), None)
-        step_models = dict(models)
-        if key in STAGE_OVERRIDES:
-            provider, var, fallback = STAGE_OVERRIDES[key]
-            step_models[provider] = read_env().get(var) or fallback
-        chain = [f"{p} ({step_models[p]})" for p in order]
-        preview = []
-        if run is not None and has_output(run, fname):
-            text = (run / fname).read_text(encoding="utf-8", errors="replace")
-            preview = [line for line in text.splitlines() if line.strip()][:12]
-        team.append({
-            "key": key, "title": title, "what": what, "gets": gets,
-            "enabled": enabled, "status": status, "waiting_for": waiting_for,
-            "chain": chain, "last_line": last_line, "file": fname,
-            "has_output": bool(run is not None and has_output(run, fname)),
-            "preview": preview, "lines": my_lines[-8:],
-        })
-    return team
+def run_summary(run):
+    state = read_json(run / "run_state.json")
+    verdict = ""
+    review_files = [s.get("file") for s in (state or {}).get("steps", []) if s.get("kind") == "review" and s.get("file")]
+    review_text = read_text(run / review_files[-1]) if review_files else read_text(run / "09_review.md")
+    head = review_text[:80].upper()
+    if "APPROVE" in head:
+        verdict = "APPROVE"
+    elif "REVISE" in head:
+        verdict = "REVISE"
+    pr = ""
+    for line in run_log(run):
+        match = PR_RE.search(line)
+        if match:
+            pr = match.group(0)
+    return {
+        "name": run.name, "status": run_status(state) if state else ("finished" if (run / "10_archive.md").exists() else "old"),
+        "task": (state or {}).get("task", ""), "steps": len((state or {}).get("steps", [])),
+        "verdict": verdict, "pr": pr,
+    }
 
 
 def build_state():
-    run = newest_run()
-    log = read_log(run) if run else []
-    running = STUDIO.running()
+    runs = all_runs()
+    run = runs[0] if runs else None
+    state = read_json(run / "run_state.json") if run else None
+    status = run_status(state) if run else "none"
+    proc = LAUNCHED["proc"]
+    message = (state or {}).get("message", "")
+    if status != "running" and proc is not None:
+        no_new_run = run is None or run.stat().st_mtime < LAUNCHED["at"] - 1
+        if proc.poll() is None and time.time() - LAUNCHED["at"] < 45:
+            status = "starting"
+        elif proc.poll() not in (None, 0) and no_new_run:
+            status, message = "failed", "The night shift stopped before its first step. Open Studio console (errors) to see why."
+    team, settings = td.load_config(CONFIG_PATH)
+    log = run_log(run) if run else []
+    steps = (state or {}).get("steps", [])
+    current = next((s for s in reversed(steps) if s.get("status") == "running"), None) if status == "running" else None
+
+    roles = []
+    for key in td.ROLE_ORDER:
+        mine = [s for s in steps if s.get("role") == key]
+        last = mine[-1] if mine else None
+        my_lines = [line for line in log if f"] {key}:" in line]
+        if last and last.get("status") == "running" and status == "running":
+            failing = my_lines and "failed" in my_lines[-1]
+            state_word = "TROUBLE" if failing else "WORKING"
+        elif not team[key]["enabled"]:
+            state_word = "OFF"
+        elif last:
+            state_word = {"done": "DONE", "skipped": "SKIPPED", "failed": "FAILED", "stopped": "STOPPED",
+                          "running": "STOPPED"}.get(last.get("status"), "DONE")
+        else:
+            state_word = "WAITING" if status == "running" else "IDLE"
+        roles.append({
+            "key": key, "title": td.ROLE_INFO[key]["title"], "does": td.ROLE_INFO[key]["does"],
+            "enabled": team[key]["enabled"], "status": state_word,
+            "reports_to": td.ROLE_INFO[team[key]["reports_to"]]["title"] if team[key]["reports_to"] else "",
+            "level": td.distance(team, key),
+            "chain": [f"{td.PROVIDER_LABELS[p]} ({model_for(key, p)})" for p in team[key]["providers"]],
+            "last_line": my_lines[-1] if my_lines else "",
+            "steps": [{"n": s["n"], "title": s["title"], "status": s["status"], "file": s.get("file", "")} for s in mine],
+        })
+
     return {
         "version": project_version(),
-        "studio": {"running": running, "console": list(STUDIO.console)[-60:]},
-        "macro": macro_progress(),
+        "status": status,
         "run": run.name if run else None,
-        "roles": team_state(run, log, running),
-        "log": log[-300:],
-        "runs": list_runs(),
+        "message": message,
+        "task": (state or {}).get("task", ""),
+        "planned": (state or {}).get("planned_steps", 0),
+        "steps": [{k: s.get(k) for k in ("n", "role", "title", "status", "provider", "file", "started", "ended")} for s in steps],
+        "current": current,
+        "relay": (state or {}).get("relay", ""),
+        "notes": (state or {}).get("notes", {}),
+        "roles": roles,
+        "lead": settings["lead"],
+        "log": log[-400:],
+        "console": read_text(CONSOLE_LOG, 12000).splitlines()[-80:],
+        "macro": macro_progress(),
+        "runs": [run_summary(r) for r in runs[:15]],
+        "now": time.time(),
+    }
+
+
+# ---------------------------------------------------------------- actions
+def start_studio():
+    state = read_json(all_runs()[0] / "run_state.json") if all_runs() else None
+    if run_status(state) == "running":
+        return "A night shift is already running."
+    proc = LAUNCHED["proc"]
+    if proc is not None and proc.poll() is None:
+        return "A night shift is starting."
+    try:
+        STOP_FLAG.unlink()
+    except OSError:
+        pass
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    console = open(CONSOLE_LOG, "w", encoding="utf-8")
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    # its own process: it keeps working if the dashboard is closed
+    LAUNCHED["proc"] = subprocess.Popen([sys.executable, "-u", str(STUDIO_SCRIPT)], cwd=str(PROJECT_ROOT), env=env,
+                                        stdout=console, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **kwargs)
+    LAUNCHED["at"] = time.time()
+    say("Night shift started.")
+    return "Night shift started. The first step appears in a few seconds."
+
+
+def request_stop():
+    STOP_FLAG.write_text("stop", encoding="utf-8")
+    return "Stop requested. The night shift stops after the step it is on."
+
+
+def force_stop():
+    runs = all_runs()
+    state = read_json(runs[0] / "run_state.json") if runs else None
+    pid = (state or {}).get("pid")
+    proc = LAUNCHED["proc"]
+    if run_status(state) not in ("running", "lost") and not (proc and proc.poll() is None):
+        return "No night shift is running."
+    if pid:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    if proc and proc.poll() is None:
+        proc.terminate()
+    if state is not None:
+        state.update(status="stopped", message="Force-stopped from the dashboard.")
+        tmp = runs[0] / "run_state.json.tmp"
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, runs[0] / "run_state.json")
+    try:
+        STOP_FLAG.unlink()
+    except OSError:
+        pass
+    say("Night shift force-stopped.")
+    return "Force-stopped. Finished steps stay in the run folder."
+
+
+def config_payload():
+    team, settings = td.load_config(CONFIG_PATH)
+    return {
+        "team": team, "settings": settings, "order": td.ROLE_ORDER,
+        "info": td.ROLE_INFO, "providers": td.PROVIDERS, "labels": td.PROVIDER_LABELS,
+        "models": {key: {p: model_for(key, p) for p in td.PROVIDERS} for key in td.ROLE_ORDER},
     }
 
 
 def output_text(run_name, file_name):
-    if not re.fullmatch(r"\d{8}-\d{6}", run_name or "") or not re.fullmatch(r"\d\d_[a-z_]+\.(md|txt)", file_name or ""):
+    if not RUN_RE.fullmatch(run_name or "") or not FILE_RE.fullmatch(file_name or ""):
         return None
     path = RUNS_DIR / run_name / file_name
-    if not path.is_file():
-        return None
-    return path.read_text(encoding="utf-8", errors="replace")
+    return read_text(path) if path.is_file() else None
 
 
-def set_role(role, enabled):
-    if role not in ROLE_KEYS:
-        raise ValueError("unknown role")
-    roles = load_config()
-    roles[role] = bool(enabled)
-    save_config(roles)
+def shutdown_dashboard(reason):
+    say(f"Dashboard closing: {reason}")
+    if SERVER is not None:
+        threading.Thread(target=SERVER.shutdown, daemon=True).start()
+
+
+def watch_page():
+    """Close the dashboard when its window is gone. A night shift keeps running either way."""
+    started = time.time()
+    while True:
+        time.sleep(3)
+        now = time.time()
+        if BYE_AT and (LAST_SEEN is None or LAST_SEEN < BYE_AT) and now - BYE_AT > 10:
+            return shutdown_dashboard("the window was closed")
+        if LAST_SEEN is None and now - started > 90:
+            return shutdown_dashboard("the window never connected")
+        if LAST_SEEN is not None and now - LAST_SEEN > 20 * 60:
+            return shutdown_dashboard("no contact with the window for 20 minutes")
 
 
 # ---------------------------------------------------------------- web server
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
-        return  # keep the console quiet
+        return
 
     def _send(self, code, body, content_type):
         data = body.encode("utf-8") if isinstance(body, str) else body
@@ -392,44 +379,80 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
 
     def do_GET(self):
+        global LAST_SEEN
         url = urlparse(self.path)
+        query = parse_qs(url.query)
         if url.path == "/":
-            self._send(200, PAGE, "text/html; charset=utf-8")
-        elif url.path == "/api/state":
-            global LAST_SEEN
+            return self._send(200, PAGE, "text/html; charset=utf-8")
+        if url.path == "/api/state":
             LAST_SEEN = time.time()
-            self._json(build_state())
-        elif url.path == "/api/output":
-            query = parse_qs(url.query)
+            return self._json(build_state())
+        if url.path == "/api/config":
+            return self._json(config_payload())
+        if url.path == "/api/orders":
+            return self._json({"text": read_text(ORDERS)})
+        if url.path == "/api/run":
+            name = query.get("run", [""])[0]
+            state = read_json(RUNS_DIR / name / "run_state.json") if RUN_RE.fullmatch(name) else None
+            files = sorted(p.name for p in (RUNS_DIR / name).glob("*") if FILE_RE.fullmatch(p.name)) if RUN_RE.fullmatch(name) else []
+            return self._json({"state": state, "files": files})
+        if url.path == "/api/output":
             text = output_text(query.get("run", [""])[0], query.get("file", [""])[0])
             if text is None:
-                self._json({"error": "not found"}, 404)
-            else:
-                self._send(200, text, "text/plain; charset=utf-8")
-        else:
-            self._json({"error": "not found"}, 404)
+                return self._json({"error": "not found"}, 404)
+            return self._send(200, text, "text/plain; charset=utf-8")
+        self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if urlparse(self.path).path == "/api/quit":
-            self._json({"message": "Dashboard closed."})
-            threading.Thread(target=shutdown_dashboard, daemon=True).start()
-            return
-        length = int(self.headers.get("Content-Length") or 0)
-        try:
-            body = json.loads(self.rfile.read(length) or b"{}")
-        except ValueError:
-            return self._json({"error": "bad request"}, 400)
+        global BYE_AT
         path = urlparse(self.path).path
-        if path == "/api/toggle":
-            try:
-                set_role(str(body.get("role", "")), body.get("enabled", True))
-            except ValueError:
-                return self._json({"error": "unknown role"}, 400)
-            return self._json({"message": "Saved. The change applies to the next role that starts."})
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        if path == "/api/bye":
+            BYE_AT = time.time()
+            return self._json({"ok": True})
+        if path == "/api/quit":
+            self._json({"message": "Dashboard closed. A running night shift keeps going."})
+            return shutdown_dashboard("Quit was pressed")
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            return self._json({"error": "The request could not be read."}, 400)
         if path == "/api/start":
-            return self._json({"message": STUDIO.start()})
+            return self._json({"message": start_studio()})
         if path == "/api/stop":
-            return self._json({"message": STUDIO.stop()})
+            return self._json({"message": request_stop()})
+        if path == "/api/kill":
+            return self._json({"message": force_stop()})
+        if path == "/api/orders":
+            text = str(body.get("text", ""))[:20000]
+            ORDERS.write_text(text, encoding="utf-8")
+            return self._json({"message": "Orders saved. The next night shift reads them first." if text.strip()
+                               else "Orders cleared. The next night shift works the roadmap's next task."})
+        if path == "/api/toggle":
+            team, settings = td.load_config(CONFIG_PATH)
+            role = body.get("role")
+            if role not in team:
+                return self._json({"error": "Unknown role."}, 400)
+            if role == settings["lead"] and not body.get("enabled", True):
+                return self._json({"error": f"The {td.ROLE_INFO[role]['title']} picks the task and cannot be switched off. "
+                                            "Choose another lead in Team setup first."}, 400)
+            team[role]["enabled"] = bool(body.get("enabled", True))
+            td.save_config(CONFIG_PATH, team, settings)
+            return self._json({"message": f"{td.ROLE_INFO[role]['title']} switched {'on' if team[role]['enabled'] else 'off'}. "
+                                          "It applies from the next step."})
+        if path == "/api/config":
+            try:
+                team, settings = td.validate(body)
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            td.save_config(CONFIG_PATH, team, settings)
+            return self._json({"message": "Team setup saved. On/off applies from the next step; the rest from the next night shift.",
+                               "config": config_payload()})
+        if path == "/api/config/reset":
+            team, settings = td.normalise({})
+            td.save_config(CONFIG_PATH, team, settings)
+            return self._json({"message": "Team setup reset to the defaults.", "config": config_payload()})
         self._json({"error": "not found"}, 404)
 
 
@@ -439,248 +462,545 @@ PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <title>Night Shift Studio</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <style>
-  :root { --bg:#14161b; --panel:#1d2028; --line:#2c313c; --text:#e8eaf0; --dim:#9aa3b2;
-          --done:#3fb98a; --work:#4f9dfb; --wait:#6b7385; --trouble:#f0a03c; --off:#4a4f5c; --skip:#8b6fd6; }
+  :root { --bg:#111318; --panel:#1a1d24; --panel2:#20242d; --line:#2b303b; --text:#e6e8ee; --dim:#949cab;
+          --done:#3fb98a; --work:#4f9dfb; --wait:#5f6676; --trouble:#f0a03c; --off:#3c414c; --skip:#8b6fd6; --fail:#e5534b; }
   * { box-sizing:border-box; }
-  body { margin:0; font:14px/1.45 system-ui,Segoe UI,Arial,sans-serif; background:var(--bg); color:var(--text); }
-  header { display:flex; align-items:center; gap:12px; padding:12px 20px; background:#181b22; border-bottom:1px solid var(--line); flex-wrap:wrap; position:sticky; top:0; z-index:5; }
-  header h1 { font-size:16px; margin:0; letter-spacing:.02em; display:flex; align-items:center; gap:8px; }
+  html, body { height:100%; }
+  body { margin:0; font:13.5px/1.45 "Segoe UI",system-ui,Arial,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:10px; padding:10px 18px; background:#161920; border-bottom:1px solid var(--line); position:sticky; top:0; z-index:10; flex-wrap:wrap; }
+  header h1 { font-size:15px; margin:0 6px 0 0; display:flex; align-items:center; gap:8px; letter-spacing:.02em; }
   header h1::before { content:""; width:10px; height:10px; border-radius:50%; background:var(--done); box-shadow:0 0 0 3px rgba(63,185,138,.18); }
-  button.quiet { background:transparent; }
-  header .spacer { flex:1; }
-  .closed { margin:40px auto; max-width:420px; text-align:center; color:var(--dim); font-size:16px; }
+  .spacer { flex:1; }
   .muted { color:var(--dim); }
-  button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:7px 14px; cursor:pointer; }
+  button { font:inherit; color:var(--text); background:var(--panel2); border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; }
   button:hover:not(:disabled) { border-color:var(--work); }
-  button:disabled { opacity:.4; cursor:default; }
-  .pill { display:inline-block; padding:2px 9px; border-radius:99px; font-size:12px; font-weight:600; background:var(--wait); color:#fff; }
-  .pill.DONE { background:var(--done); } .pill.WORKING { background:var(--work); } .pill.TROUBLE { background:var(--trouble); }
-  .pill.OFF { background:var(--off); } .pill.SKIPPED { background:var(--skip); } .pill.WAITING { background:var(--wait); }
-  .pill.STOPPED { background:var(--off); }
-  .banner { margin:10px 20px 0; padding:8px 12px; border-radius:6px; background:var(--panel); border:1px solid var(--line); display:none; }
-  main { display:grid; grid-template-columns: 340px 1fr; gap:16px; padding:16px 20px; }
-  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
-  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
-  section h2 { font-size:14px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:0 0 10px; }
-  .bar { height:8px; background:#11131a; border-radius:99px; overflow:hidden; border:1px solid var(--line); }
-  .bar > span { display:block; height:100%; background:var(--done); }
-  .phase { margin:10px 0; }
-  .phase .row { display:flex; justify-content:space-between; gap:8px; }
-  .phase.current { color:var(--text); } .phase.current .bar > span { background:var(--work); }
-  .phase small { color:var(--dim); }
-  .team { display:grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap:12px; }
-  .card { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px; display:flex; flex-direction:column; gap:6px; }
-  .card.off { opacity:.55; }
-  .card .head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  .card .title { font-weight:600; }
-  .card p { margin:0; }
-  .card .small { font-size:12px; color:var(--dim); }
-  .card .now { font-size:12px; background:#11131a; border-radius:6px; padding:6px 8px; word-break:break-word; min-height:30px; }
-  .switch { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--dim); cursor:pointer; user-select:none; }
-  .switch input { width:34px; height:18px; accent-color:var(--done); cursor:pointer; }
-  details summary { cursor:pointer; color:var(--dim); font-size:12px; }
-  pre { white-space:pre-wrap; word-break:break-word; font:12px/1.45 Consolas,monospace; background:#0f1115; border:1px solid var(--line); border-radius:6px; padding:8px; max-height:320px; overflow:auto; margin:6px 0 0; }
-  .toolbar { display:flex; gap:10px; align-items:center; margin-bottom:8px; flex-wrap:wrap; }
-  select { font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:5px 8px; }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  td, th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
-  th { color:var(--dim); font-weight:600; }
+  button.primary { background:#1f4f8a; border-color:#2c66ad; }
+  button.danger:hover:not(:disabled) { border-color:var(--fail); }
+  button.link { background:none; border:none; color:var(--work); padding:0 4px; }
+  button:disabled { opacity:.35; cursor:default; }
+  .pill { display:inline-block; padding:1px 9px; border-radius:99px; font-size:11.5px; font-weight:600; background:var(--wait); color:#fff; white-space:nowrap; }
+  .DONE,.finished { background:var(--done); } .WORKING,.running,.starting { background:var(--work); } .TROUBLE,.lost { background:var(--trouble); }
+  .OFF,.IDLE,.none,.old { background:var(--off); } .SKIPPED,.skipped { background:var(--skip); } .FAILED,.failed { background:var(--fail); }
+  .STOPPED,.stopped { background:#6b5a3c; } .WAITING { background:var(--wait); }
+  nav { display:flex; gap:2px; padding:0 18px; background:#161920; border-bottom:1px solid var(--line); }
+  nav button { background:none; border:none; border-bottom:2px solid transparent; border-radius:0; padding:9px 14px; color:var(--dim); }
+  nav button.on { color:var(--text); border-bottom-color:var(--work); }
+  .banner { margin:10px 18px 0; padding:8px 12px; border-radius:6px; background:var(--panel2); border:1px solid var(--line); display:none; }
+  .banner.error { border-color:var(--fail); }
+  .tab { display:none; padding:14px 18px 40px; }
+  .tab.on { display:block; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; min-width:0; }
+  section h2 { font-size:11.5px; text-transform:uppercase; letter-spacing:.07em; color:var(--dim); margin:0 0 10px; font-weight:600; }
+  .grid { display:grid; gap:14px; }
+  .live-top { grid-template-columns: 2fr 1fr; margin-bottom:14px; }
+  .live-main { grid-template-columns: 260px minmax(0,1.25fr) minmax(0,1fr); margin-bottom:14px; }
+  .live-bottom { grid-template-columns: minmax(0,1fr) minmax(0,1.4fr); }
+  @media (max-width: 1150px) { .live-main { grid-template-columns: 1fr 1fr; } .live-main > :first-child { grid-column:1 / -1; } }
+  @media (max-width: 800px) { .live-top, .live-main, .live-bottom { grid-template-columns: 1fr; } }
+  .bar { height:8px; background:#0d0f13; border-radius:99px; overflow:hidden; border:1px solid var(--line); }
+  .bar > span { display:block; height:100%; background:var(--done); transition:width .4s; }
+  .bar.blue > span { background:var(--work); }
+  .now-task { font-size:15px; font-weight:600; margin:4px 0 8px; }
+  .now-step { margin:8px 0 0; }
+  textarea { width:100%; min-height:92px; resize:vertical; font:inherit; color:var(--text); background:#0f1115; border:1px solid var(--line); border-radius:6px; padding:8px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .phase { margin:9px 0; font-size:12.5px; }
+  .phase .head { display:flex; justify-content:space-between; gap:8px; margin-bottom:3px; }
+  .phase small { color:var(--dim); display:block; margin-top:2px; }
+  .phase.current .bar > span { background:var(--work); }
+  .scroll { max-height:520px; overflow:auto; }
+  .steps { list-style:none; margin:0; padding:0; }
+  .steps li { display:grid; grid-template-columns: 28px 12px minmax(0,1fr) auto; gap:8px; align-items:center; padding:6px 4px; border-bottom:1px solid var(--line); }
+  .steps li.running { background:rgba(79,157,251,.08); }
+  .steps .n { color:var(--dim); text-align:right; font-variant-numeric:tabular-nums; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--wait); }
+  .dot.done { background:var(--done); } .dot.running { background:var(--work); animation:pulse 1.2s infinite; } .dot.failed { background:var(--fail); }
+  .dot.skipped { background:var(--skip); } .dot.stopped { background:#6b5a3c; }
+  @keyframes pulse { 50% { opacity:.35; } }
+  .steps .meta { font-size:11.5px; color:var(--dim); }
+  .team { display:grid; gap:8px; }
+  .card { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .card.off { opacity:.5; }
+  .card .top { display:flex; align-items:center; gap:8px; }
+  .card .name { font-weight:600; flex:1; min-width:0; }
+  .card .line { font-size:11.5px; color:var(--dim); margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .switch { position:relative; width:32px; height:18px; flex:none; }
+  .switch input { opacity:0; width:0; height:0; }
+  .switch span { position:absolute; inset:0; background:var(--off); border-radius:99px; cursor:pointer; transition:.2s; }
+  .switch span::before { content:""; position:absolute; width:14px; height:14px; left:2px; top:2px; background:#fff; border-radius:50%; transition:.2s; }
+  .switch input:checked + span { background:var(--done); }
+  .switch input:checked + span::before { transform:translateX(14px); }
+  pre { white-space:pre-wrap; word-break:break-word; font:12px/1.5 Consolas,"Cascadia Mono",monospace; background:#0d0f13; border:1px solid var(--line); border-radius:6px; padding:9px; margin:0; }
+  pre.log { max-height:360px; overflow:auto; }
+  select, input[type=number] { font:inherit; color:var(--text); background:#0f1115; border:1px solid var(--line); border-radius:6px; padding:4px 6px; }
+  table { width:100%; border-collapse:collapse; }
+  td, th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:middle; }
+  th { color:var(--dim); font-weight:600; font-size:12px; }
   a { color:var(--work); }
-  .span2 { grid-column: 1 / -1; }
-  @media (min-width: 1001px) { .wide { grid-column: 1 / -1; } }
+  .setup { grid-template-columns: minmax(0,1.6fr) minmax(0,1fr); }
+  @media (max-width: 1000px) { .setup { grid-template-columns: 1fr; } }
+  .field { display:grid; grid-template-columns: 210px minmax(0,1fr); gap:8px 12px; align-items:center; margin-bottom:8px; }
+  .field .hint { grid-column:2; color:var(--dim); font-size:12px; margin-top:-4px; }
+  .checks { display:flex; flex-wrap:wrap; gap:6px 14px; }
+  .checks label { display:flex; gap:5px; align-items:center; }
+  .tree { font-family:Consolas,monospace; font-size:12.5px; line-height:1.7; }
+  .drawer-back { position:fixed; inset:0; background:rgba(0,0,0,.45); display:none; z-index:20; }
+  .drawer { position:fixed; top:0; right:0; bottom:0; width:min(760px, 92vw); background:var(--panel); border-left:1px solid var(--line); z-index:21; display:none; flex-direction:column; }
+  .drawer.on, .drawer-back.on { display:flex; }
+  .drawer header { position:static; }
+  .drawer .body { padding:14px 16px; overflow:auto; flex:1; }
+  .drawer .body pre { min-height:100%; }
+  .drawer h2 { font-size:11.5px; text-transform:uppercase; letter-spacing:.07em; color:var(--dim); margin:6px 0 8px; font-weight:600; }
+  .kv { display:grid; grid-template-columns: 130px 1fr; gap:4px 10px; margin-bottom:12px; }
+  .kv div:nth-child(odd) { color:var(--dim); }
 </style>
 </head>
 <body>
 <header>
   <h1>Night Shift Studio</h1>
-  <span id="studioPill" class="pill">...</span>
-  <button id="startBtn">Start a night shift</button>
-  <button id="stopBtn">Stop</button>
-  <button id="quitBtn" class="quiet">Quit</button>
+  <span id="statusPill" class="pill none">...</span>
+  <button id="startBtn" class="primary">Start a night shift</button>
+  <button id="stopBtn" title="Finish the current step, then stop">Stop after this step</button>
+  <button id="killBtn" class="danger" title="Stop immediately">Force stop</button>
   <span class="spacer"></span>
   <span class="muted" id="version"></span>
-  <span class="muted" id="runName"></span>
+  <button id="quitBtn">Quit</button>
 </header>
+<nav>
+  <button data-tab="live" class="on">Live</button>
+  <button data-tab="setup">Team setup</button>
+  <button data-tab="runs">Runs</button>
+</nav>
 <div id="banner" class="banner"></div>
 
-<main>
+<div id="tab-live" class="tab on">
+  <div class="grid live-top">
+    <section>
+      <h2>Tonight's night shift</h2>
+      <div id="nowRun" class="muted"></div>
+      <div id="nowTask" class="now-task"></div>
+      <div class="bar blue"><span id="nowBar" style="width:0%"></span></div>
+      <div id="nowStep" class="now-step muted"></div>
+    </section>
+    <section>
+      <h2>Orders for the team</h2>
+      <textarea id="orders" placeholder="Tell the boss what to work on next. Leave empty to work the roadmap's next task."></textarea>
+      <div class="row" style="margin-top:6px"><button id="ordersBtn">Save orders</button><span class="muted" id="ordersNote"></span></div>
+    </section>
+  </div>
+  <div class="grid live-main">
+    <section>
+      <h2>Whole project</h2>
+      <div id="macroTotal"></div>
+      <div class="bar" style="margin:6px 0 10px"><span id="macroBar" style="width:0%"></span></div>
+      <div id="phases" class="scroll" style="max-height:470px"></div>
+    </section>
+    <section>
+      <h2>Every step of this run</h2>
+      <div id="stepsBox" class="scroll"><ul id="steps" class="steps"></ul></div>
+    </section>
+    <section>
+      <h2>The team</h2>
+      <div id="team" class="team"></div>
+    </section>
+  </div>
+  <div class="grid live-bottom">
+    <section>
+      <h2>Latest meeting relay</h2>
+      <pre id="relay" class="log"></pre>
+    </section>
+    <section>
+      <h2>Activity</h2>
+      <div class="row" style="margin-bottom:8px">
+        <label class="muted" for="filter">Show</label><select id="filter"></select>
+        <span class="muted" id="logInfo"></span>
+        <span class="spacer"></span>
+        <button class="link" id="consoleBtn">Studio console (errors)</button>
+      </div>
+      <pre id="activity" class="log"></pre>
+    </section>
+  </div>
+</div>
+
+<div id="tab-setup" class="tab">
+  <div class="grid setup">
+    <section>
+      <h2>How the team works</h2>
+      <div class="field"><label for="lead">Who picks the task</label><select id="lead"></select>
+        <div class="hint">The lead writes the brief everyone works from.</div></div>
+      <div class="field"><label for="reach">Hierarchy distance</label>
+        <select id="reach">
+          <option value="1">1 level: work goes to the direct supervisor only</option>
+          <option value="2">2 levels: also to the supervisor's supervisor</option>
+          <option value="3">3 levels</option>
+          <option value="9">All the way up: every supervisor above sees it</option>
+        </select>
+        <div class="hint">How far up the hierarchy a finished piece of work travels.</div></div>
+      <div class="field"><label for="fix">Bug-fix rounds</label>
+        <select id="fix"><option value="0">0: no fix round</option><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
+        <div class="hint">After the first build, how many times the archivist can send bugs back to the programmer.</div></div>
+      <div class="field"><label for="host">Meeting host</label><select id="host"></select></div>
+      <div class="field"><label for="style">Meeting style</label>
+        <select id="style">
+          <option value="round_table">Round table: the host asks each member a question, they answer, the host relays</option>
+          <option value="check_in">Quick check-in: the host reads the work and relays (one call)</option>
+        </select></div>
+      <div class="field"><label>When to meet</label>
+        <div class="checks"><label><input type="checkbox" id="mPlan"> After planning</label><label><input type="checkbox" id="mBuild"> After the build</label></div></div>
+      <div class="field"><label>Who attends</label><div class="checks" id="attendees"></div>
+        <div class="hint">Tick nobody to invite everyone who is switched on.</div></div>
+      <h2 style="margin-top:18px">Members</h2>
+      <div style="overflow:auto"><table>
+        <thead><tr><th>Member</th><th>On</th><th>Reports to</th><th>1st choice</th><th>2nd</th><th>3rd</th><th>Memory (runs)</th></tr></thead>
+        <tbody id="members"></tbody>
+      </table></div>
+      <div class="row" style="margin-top:14px">
+        <button id="saveSetup" class="primary">Save team setup</button>
+        <button id="resetSetup">Reset to defaults</button>
+        <span class="muted" id="setupNote"></span>
+      </div>
+    </section>
+    <section>
+      <h2>Hierarchy</h2>
+      <div id="tree" class="tree"></div>
+      <h2 style="margin-top:18px">Cost of one night shift</h2>
+      <div id="cost"></div>
+      <h2 style="margin-top:18px">Models</h2>
+      <div id="models" class="muted" style="font-size:12.5px"></div>
+    </section>
+  </div>
+</div>
+
+<div id="tab-runs" class="tab">
   <section>
-    <h2>Whole project</h2>
-    <div id="macroTotal"></div>
-    <div class="bar" style="margin:8px 0 14px"><span id="macroBar" style="width:0%"></span></div>
-    <div id="phases"></div>
+    <h2>Recent night shifts</h2>
+    <table><thead><tr><th>Run</th><th>State</th><th>Task</th><th>Steps</th><th>Boss verdict</th><th>Pull request</th><th></th></tr></thead>
+    <tbody id="runs"></tbody></table>
   </section>
+</div>
 
-  <section>
-    <h2>The team, in run order</h2>
-    <div id="team" class="team"></div>
-  </section>
-
-  <section class="wide">
-    <h2>Activity</h2>
-    <div class="toolbar">
-      <label class="muted" for="filter">Show</label>
-      <select id="filter"></select>
-      <span class="muted" id="logInfo"></span>
-    </div>
-    <pre id="activity"></pre>
-    <details style="margin-top:10px"><summary>Raw studio console (for errors)</summary><pre id="console"></pre></details>
-  </section>
-
-  <section class="wide">
-    <h2>Recent runs</h2>
-    <table>
-      <thead><tr><th>Run</th><th>Boss verdict</th><th>State</th><th>Pull request</th></tr></thead>
-      <tbody id="runs"></tbody>
-    </table>
-  </section>
-</main>
+<div id="drawerBack" class="drawer-back"></div>
+<div id="drawer" class="drawer">
+  <header><strong id="drawerTitle"></strong><span class="spacer"></span><button id="drawerClose">Close</button></header>
+  <div id="drawerBody" class="body"></div>
+</div>
 
 <script>
-let state = null;
-let filterValue = "all";
 const $ = (id) => document.getElementById(id);
+let S = null, CFG = null, failures = 0, filterValue = "all";
+const drawn = {};   // section -> last signature, so polling only redraws what changed
 
 function el(tag, cls, text) {
-  const node = document.createElement(tag);
-  if (cls) node.className = cls;
-  if (text !== undefined && text !== null) node.textContent = text;
-  return node;
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined && text !== null) n.textContent = text;
+  return n;
 }
-
-function showBanner(message) {
+function changed(name, value) {
+  const sig = JSON.stringify(value);
+  if (drawn[name] === sig) return false;
+  drawn[name] = sig;
+  return true;
+}
+function banner(msg, isError) {
   const b = $("banner");
-  b.textContent = message;
-  b.style.display = message ? "block" : "none";
+  b.textContent = msg || "";
+  b.className = "banner" + (isError ? " error" : "");
+  b.style.display = msg ? "block" : "none";
+}
+function clock(t) { return t ? new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"}) : ""; }
+function dur(a, b) {
+  if (!a) return "";
+  const s = Math.max(0, Math.round((b || (S ? S.now : Date.now() / 1000)) - a));
+  return s < 60 ? s + "s" : Math.floor(s / 60) + "m " + (s % 60) + "s";
+}
+const STATUS_WORDS = {running: "Running", starting: "Starting", finished: "Finished", stopped: "Stopped", failed: "Failed",
+                      lost: "Stopped unexpectedly", none: "No runs yet", old: "Old run"};
+
+async function api(path, body) {
+  const opts = body === undefined ? {cache: "no-store"} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || "Something went wrong.");
+  return data;
+}
+async function act(path, body) {
+  try { const d = await api(path, body || {}); banner(d.message || ""); poll(); return d; }
+  catch (e) { banner(e.message, true); }
 }
 
-async function post(path, body) {
-  const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
-  const data = await r.json();
-  showBanner(data.message || data.error || "");
-  poll();
+/* ---------------- drawer (never touched by polling) ---------------- */
+function openDrawer(title, nodes) {
+  $("drawerTitle").textContent = title;
+  $("drawerBody").replaceChildren(...nodes);
+  $("drawer").classList.add("on"); $("drawerBack").classList.add("on");
+}
+function closeDrawer() { $("drawer").classList.remove("on"); $("drawerBack").classList.remove("on"); }
+async function showFile(run, file, title) {
+  const pre = el("pre", "", "Loading...");
+  openDrawer(title || file, [pre]);
+  const r = await fetch("/api/output?run=" + encodeURIComponent(run) + "&file=" + encodeURIComponent(file), {cache: "no-store"});
+  pre.textContent = r.ok ? await r.text() : "This output could not be loaded.";
+}
+function showRole(key) {
+  const r = S.roles.find((x) => x.key === key);
+  if (!r) return;
+  const kv = el("div", "kv");
+  const add = (k, v) => kv.append(el("div", "", k), el("div", "", v));
+  add("Status", r.status); add("What it does", r.does); add("Reports to", r.reports_to || "nobody (top)");
+  add("Level", r.level === 0 ? "top" : r.level + " below the top"); add("Model order", r.chain.join("  →  "));
+  add("Latest", r.last_line || "nothing yet");
+  const list = el("ul", "steps");
+  for (const s of r.steps) list.append(stepRow(Object.assign({role: key}, s), S.run));
+  if (!r.steps.length) list.append(el("li", "muted", "No steps for this member in this run."));
+  openDrawer(r.title, [kv, el("h2", "", "Its steps in this run"), list]);
+}
+async function showRun(name) {
+  const d = await api("/api/run?run=" + encodeURIComponent(name));
+  const list = el("ul", "steps");
+  const steps = (d.state && d.state.steps) || [];
+  for (const s of steps) list.append(stepRow(s, name));
+  if (!steps.length) for (const f of d.files) {
+    const li = el("li"); li.append(el("span", "n", ""), el("span", "dot done"), el("span", "", f));
+    const b = el("button", "link", "View"); b.onclick = () => showFile(name, f); li.append(b); list.append(li);
+  }
+  const nodes = [list];
+  if (d.state && d.state.relay) nodes.push(el("h2", "", "Last meeting relay"), el("pre", "", d.state.relay));
+  openDrawer("Run " + name, nodes);
+}
+function stepRow(s, run) {
+  const li = el("li", s.status === "running" ? "running" : "");
+  const mid = el("div");
+  mid.append(el("div", "", s.title));
+  const meta = [s.status, s.provider || "", s.started ? clock(s.started) : "", s.started ? dur(s.started, s.ended) : ""].filter(Boolean).join(" · ");
+  mid.append(el("div", "meta", meta));
+  li.append(el("span", "n", s.n), el("span", "dot " + s.status), mid);
+  if (s.file) { const b = el("button", "link", "View"); b.onclick = () => showFile(run, s.file, s.title); li.append(b); }
+  else li.append(el("span"));
+  return li;
 }
 
+/* ---------------- live ---------------- */
 async function poll() {
   try {
-    const r = await fetch("/api/state", {cache: "no-store"});
-    state = await r.json();
+    S = await api("/api/state");
+    failures = 0;
+    if ($("banner").dataset.lost) { banner(""); delete $("banner").dataset.lost; }
     render();
   } catch (e) {
-    showBanner("Lost connection to the dashboard. Keep its window open.");
+    failures += 1;
+    if (failures >= 3) { banner("Lost contact with the dashboard. Start it again with Night Shift Dashboard.bat.", true); $("banner").dataset.lost = "1"; }
   }
 }
-
 function render() {
-  const s = state;
-  $("version").textContent = "Project version " + s.version;
-  $("runName").textContent = s.run ? "Latest run " + s.run : "No runs yet";
-  const pill = $("studioPill");
-  pill.textContent = s.studio.running ? "Running" : "Stopped";
-  pill.className = "pill " + (s.studio.running ? "WORKING" : "OFF");
-  $("startBtn").disabled = s.studio.running;
-  $("stopBtn").disabled = !s.studio.running;
+  $("version").textContent = "Project " + S.version;
+  const pill = $("statusPill");
+  pill.textContent = STATUS_WORDS[S.status] || S.status;
+  pill.className = "pill " + S.status;
+  const live = S.status === "running" || S.status === "starting";
+  $("startBtn").disabled = live;
+  $("stopBtn").disabled = S.status !== "running";
+  $("killBtn").disabled = !(live || S.status === "lost");
+
+  // now
+  const done = S.steps.filter((s) => s.status !== "running").length;
+  $("nowRun").textContent = S.run ? "Run " + S.run + " · " + (STATUS_WORDS[S.status] || S.status) + (S.message ? " · " + S.message : "") : "No night shift has run yet. Press Start.";
+  $("nowTask").textContent = S.task || (live ? "The boss is choosing tonight's task..." : "");
+  $("nowBar").style.width = (S.planned ? Math.min(100, Math.round(100 * done / S.planned)) : 0) + "%";
+  if (S.current) {
+    const who = S.roles.find((r) => r.key === S.current.role);
+    $("nowStep").textContent = "Step " + S.current.n + " of up to " + S.planned + ": " + S.current.title + " · " + dur(S.current.started) +
+      (who && who.status === "TROUBLE" ? " · a provider failed, trying the next one" : "") + ". Everyone else waits for this step: the team works one step at a time.";
+  } else {
+    $("nowStep").textContent = S.planned ? done + " of up to " + S.planned + " steps done." : "";
+  }
 
   // macro
-  const m = s.macro;
-  if (m.error) {
-    $("macroTotal").textContent = m.error;
-  } else {
+  if (changed("macro", S.macro)) {
+    const m = S.macro;
     const pct = m.total ? Math.round(100 * m.done / m.total) : 0;
-    $("macroTotal").textContent = m.done + " of " + m.total + " roadmap items done (" + pct + "%)";
+    $("macroTotal").textContent = m.error || (m.done + " of " + m.total + " roadmap items done (" + pct + "%)");
     $("macroBar").style.width = pct + "%";
+    const box = $("phases"); box.replaceChildren();
+    for (const p of m.phases) {
+      const w = el("div", "phase" + (p.state === "next" ? " current" : ""));
+      const h = el("div", "head"); h.append(el("span", "", p.title), el("span", "muted", p.done + "/" + p.total));
+      const bar = el("div", "bar"); const f = el("span"); f.style.width = (p.total ? Math.round(100 * p.done / p.total) : 0) + "%"; bar.append(f);
+      w.append(h, bar, el("small", "", p.state === "next" ? "in progress" : p.state));
+      if (p.open.length) w.append(el("small", "", "Next up: " + p.open.join("; ")));
+      box.append(w);
+    }
   }
-  const phases = $("phases");
-  phases.replaceChildren();
-  for (const p of (m.phases || [])) {
-    const wrap = el("div", "phase" + (p.state === "next" ? " current" : ""));
-    const row = el("div", "row");
-    row.append(el("span", "", p.title), el("small", "", p.done + "/" + p.total));
-    const bar = el("div", "bar");
-    const fill = el("span");
-    fill.style.width = (p.total ? Math.round(100 * p.done / p.total) : 0) + "%";
-    bar.append(fill);
-    wrap.append(row, bar, el("small", "", p.state + (p.state === "next" ? " (in progress)" : "")));
-    if (p.open && p.open.length) wrap.append(el("small", "", "Next up: " + p.open.join("; ")));
-    phases.append(wrap);
+
+  // steps (keeps scroll position; follows the newest step when you are at the bottom)
+  const stepSig = S.steps.map((s) => [s.n, s.status, s.file, s.provider]);
+  if (changed("steps", [S.run, stepSig]) || S.current) {
+    const box = $("stepsBox"); const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+    const list = $("steps"); list.replaceChildren();
+    for (const s of S.steps) list.append(stepRow(s, S.run));
+    if (!S.steps.length) list.append(el("li", "muted", "No steps yet."));
+    if (atEnd) box.scrollTop = box.scrollHeight;
   }
 
   // team
-  const team = $("team");
-  team.replaceChildren();
-  for (const r of s.roles) {
-    const card = el("div", "card" + (r.enabled ? "" : " off"));
-    const head = el("div", "head");
-    const label = el("label", "switch");
-    const box = el("input");
-    box.type = "checkbox";
-    box.checked = r.enabled;
-    box.addEventListener("change", () => post("/api/toggle", {role: r.key, enabled: box.checked}));
-    label.append(box, el("span", "", r.enabled ? "On" : "Off"));
-    head.append(el("span", "title", r.title), el("span", "pill " + r.status, r.status));
-    card.append(head, label);
-    card.append(el("p", "", r.what));
-    card.append(el("div", "small", "Gets from: " + r.gets));
-    if (r.waiting_for) card.append(el("div", "small", "Waiting for: the " + r.waiting_for + " to finish"));
-    card.append(el("div", "small", "Model order: " + r.chain.join("  →  ")));
-    card.append(el("div", "now", r.last_line ? "Latest: " + r.last_line : "Nothing from this role yet."));
-    if (r.has_output) {
-      const d = el("details");
-      const sum = el("summary", "", "Show output (" + r.file + ")");
-      const pre = el("pre", "", "Loading...");
-      let loaded = false;
-      d.append(sum, pre);
-      d.addEventListener("toggle", async () => {
-        if (!d.open || loaded) return;
-        loaded = true;
-        const res = await fetch("/api/output?run=" + encodeURIComponent(s.run) + "&file=" + encodeURIComponent(r.file), {cache: "no-store"});
-        pre.textContent = res.ok ? await res.text() : "Could not load this output.";
-      });
-      card.append(d);
+  if (changed("team", S.roles.map((r) => [r.key, r.status, r.enabled, r.last_line, r.chain]))) {
+    const box = $("team"); box.replaceChildren();
+    for (const r of S.roles) {
+      const c = el("div", "card" + (r.enabled ? "" : " off"));
+      const top = el("div", "top");
+      const sw = el("label", "switch"); sw.title = r.enabled ? "Switch off" : "Switch on";
+      const box2 = el("input"); box2.type = "checkbox"; box2.checked = r.enabled;
+      box2.onchange = () => act("/api/toggle", {role: r.key, enabled: box2.checked}).then(() => { drawn.team = null; });
+      sw.append(box2, el("span"));
+      const name = el("button", "link name", r.title + (r.key === S.lead ? " (lead)" : "")); name.style.textAlign = "left"; name.style.color = "var(--text)";
+      name.onclick = () => showRole(r.key);
+      top.append(sw, name, el("span", "pill " + r.status, r.status));
+      c.append(top, el("div", "line", r.last_line ? r.last_line.replace(/^\[[^\]]*\]\s*[a-z_]+:\s*/, "") : r.chain[0]));
+      box.append(c);
     }
-    team.append(card);
   }
 
-  // filter and activity
+  // relay
+  if (changed("relay", S.relay)) $("relay").textContent = S.relay || "No meeting yet in this run.";
+
+  // filter and activity (keeps scroll unless you are at the bottom)
   const f = $("filter");
-  if (f.options.length === 0) {
-    f.append(new Option("Everyone", "all"));
-    for (const r of s.roles) f.append(new Option(r.title, r.key));
-    f.value = filterValue;
+  if (!f.options.length) { f.append(new Option("Everyone", "all")); for (const r of S.roles) f.append(new Option(r.title, r.key)); f.value = filterValue; }
+  const lines = S.log.filter((l) => filterValue === "all" || l.includes("] " + filterValue + ":") || (filterValue !== "all" && l.includes("meeting")));
+  if (changed("activity", [filterValue, lines.length, lines[lines.length - 1]])) {
+    const pre = $("activity"); const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+    pre.textContent = lines.length ? lines.join("\n") : "Nothing yet. Start a night shift to see every step here.";
+    $("logInfo").textContent = lines.length + " lines";
+    if (atEnd) pre.scrollTop = pre.scrollHeight;
   }
-  filterValue = f.value;
-  const lines = s.log.filter((line) => filterValue === "all" || line.includes("] " + filterValue + ":"));
-  $("activity").textContent = lines.length ? lines.join("\n") : "Nothing yet. Start a night shift to see the steps here.";
-  $("logInfo").textContent = lines.length + " lines";
-  $("console").textContent = s.studio.console.join("\n");
 
-  // runs
-  const body = $("runs");
-  body.replaceChildren();
-  for (const run of s.runs) {
-    const tr = el("tr");
-    const pr = el("td");
-    if (run.pr) {
-      const a = el("a", "", run.pr.replace("https://github.com/", ""));
-      a.href = run.pr; a.target = "_blank"; a.rel = "noopener";
-      pr.append(a);
-    } else {
-      pr.textContent = "none";
+  // runs tab
+  if (changed("runs", S.runs)) {
+    const body = $("runs"); body.replaceChildren();
+    for (const r of S.runs) {
+      const tr = el("tr");
+      const pr = el("td");
+      if (r.pr) { const a = el("a", "", r.pr.replace("https://github.com/", "")); a.href = r.pr; a.target = "_blank"; a.rel = "noopener"; pr.append(a); }
+      else pr.textContent = "none";
+      const open = el("td"); const b = el("button", "link", "Open"); b.onclick = () => showRun(r.name); open.append(b);
+      const st = el("td"); st.append(el("span", "pill " + r.status, STATUS_WORDS[r.status] || r.status));
+      tr.append(el("td", "", r.name), st, el("td", "", r.task || ""), el("td", "", r.steps || ""), el("td", "", r.verdict || "not reviewed"), pr, open);
+      body.append(tr);
     }
-    tr.append(el("td", "", run.name), el("td", "", run.verdict || "not reviewed"), el("td", "", run.finished ? "finished" : "stopped early"), pr);
-    body.append(tr);
+    if (!S.runs.length) body.append(el("tr", "", "No runs yet."));
   }
 }
 
-$("startBtn").addEventListener("click", () => post("/api/start"));
-$("stopBtn").addEventListener("click", () => post("/api/stop"));
-$("quitBtn").addEventListener("click", async () => {
-  if (!confirm("Quit the dashboard? A night shift that is running will be stopped.")) return;
+/* ---------------- team setup (drawn once, never by polling) ---------------- */
+function roleTitle(k) { return CFG.info[k].title; }
+function options(sel, items, value) {
+  sel.replaceChildren(); for (const [v, t] of items) sel.append(new Option(t, v)); sel.value = value;
+}
+async function loadSetup() {
+  CFG = await api("/api/config");
+  drawSetup();
+}
+function drawSetup() {
+  const t = CFG.team, s = CFG.settings, order = CFG.order;
+  const roleItems = order.map((k) => [k, roleTitle(k)]);
+  options($("lead"), roleItems, s.lead);
+  $("reach").value = String(s.report_reach >= 4 ? 9 : s.report_reach);
+  $("fix").value = String(s.fix_rounds);
+  options($("host"), roleItems, s.meetings.host);
+  $("style").value = s.meetings.style;
+  $("mPlan").checked = s.meetings.after_planning; $("mBuild").checked = s.meetings.after_build;
+  const att = $("attendees"); att.replaceChildren();
+  for (const k of order) { const l = el("label"); const c = el("input"); c.type = "checkbox"; c.value = k; c.checked = s.meetings.attendees.includes(k); c.onchange = preview; l.append(c, roleTitle(k)); att.append(l); }
+  const body = $("members"); body.replaceChildren();
+  const provItems = CFG.providers.map((p) => [p, CFG.labels[p]]);
+  for (const k of order) {
+    const tr = el("tr"); tr.dataset.key = k;
+    const on = el("input"); on.type = "checkbox"; on.checked = t[k].enabled; on.className = "on";
+    const rep = el("select", "rep"); options(rep, [["", "nobody (top)"], ...roleItems.filter(([v]) => v !== k)], t[k].reports_to || "");
+    const cells = [el("td", "", roleTitle(k)), el("td"), el("td")];
+    cells[1].append(on); cells[2].append(rep);
+    tr.append(...cells);
+    for (let i = 0; i < 3; i++) { const sel = el("select", "prov"); options(sel, provItems, t[k].providers[i]); const td = el("td"); td.append(sel); tr.append(td); }
+    const mem = el("input"); mem.type = "number"; mem.min = 0; mem.max = 50; mem.value = t[k].memory_runs; mem.className = "mem"; mem.style.width = "64px";
+    const td = el("td"); td.append(mem); tr.append(td);
+    body.append(tr);
+  }
+  const lines = CFG.order.map((k) => roleTitle(k) + ": " + t[k].providers.map((p) => CFG.labels[p] + " = " + CFG.models[k][p]).join(", "));
+  $("models").replaceChildren(...lines.map((l) => el("div", "", l)));
+  for (const n of document.querySelectorAll("#tab-setup select, #tab-setup input")) n.addEventListener("change", preview);
+  preview();
+}
+function collect() {
+  const roles = {};
+  for (const tr of document.querySelectorAll("#members tr")) {
+    const provs = [...tr.querySelectorAll(".prov")].map((s) => s.value);
+    const ordered = []; for (const p of provs.concat(CFG.providers)) if (!ordered.includes(p)) ordered.push(p);
+    roles[tr.dataset.key] = {enabled: tr.querySelector(".on").checked, reports_to: tr.querySelector(".rep").value || null,
+                             providers: ordered, memory_runs: Number(tr.querySelector(".mem").value || 0)};
+  }
+  const attendees = [...document.querySelectorAll("#attendees input:checked")].map((c) => c.value);
+  return {roles, settings: {lead: $("lead").value, report_reach: Number($("reach").value), fix_rounds: Number($("fix").value),
+          meetings: {host: $("host").value, style: $("style").value, after_planning: $("mPlan").checked, after_build: $("mBuild").checked, attendees}}};
+}
+function preview() {
+  const c = collect(), roles = c.roles, s = c.settings;
+  const kids = (p) => CFG.order.filter((k) => (roles[k].reports_to || null) === p);
+  const box = $("tree"); box.replaceChildren();
+  const seen = new Set();
+  const walk = (k, depth) => {
+    if (seen.has(k)) return; seen.add(k);
+    const line = el("div", "", "  ".repeat(depth * 2) + (depth ? "└ " : "") + roleTitle(k) +
+      (k === s.lead ? "  ★ picks the task" : "") + (k === s.meetings.host ? "  ● hosts meetings" : "") + (roles[k].enabled ? "" : "  (off)"));
+    if (!roles[k].enabled) line.className = "muted";
+    box.append(line);
+    for (const kid of kids(k)) walk(kid, depth + 1);
+  };
+  for (const top of kids(null)) walk(top, 0);
+  const lost = CFG.order.filter((k) => !seen.has(k));
+  if (lost.length) box.append(el("div", "", "Reporting goes in a circle: " + lost.map(roleTitle).join(", ") + ". Give one of them a supervisor outside the circle, or nobody."));
+  // cost: same count as the studio's plan_count
+  const on = (k) => roles[k].enabled;
+  const att = (s.meetings.attendees.length ? s.meetings.attendees : CFG.order).filter((k) => k !== s.meetings.host && on(k));
+  const per = s.meetings.style === "round_table" ? 2 + att.length : 1;
+  const meetings = (s.meetings.after_planning ? 1 : 0) + (s.meetings.after_build ? 1 : 0);
+  const total = 1 + (s.lead === "manager" ? 0 : 1) + 4 + per * meetings + 4 + 3 * s.fix_rounds + 2;
+  $("cost").replaceChildren(
+    el("div", "", "Up to " + total + " AI calls per night shift (switched-off members are skipped)."),
+    el("div", "muted", "Meetings: " + per * meetings + " calls. Each fix round: 3 calls. Each call may also read project files."));
+}
+async function saveSetup() {
+  try { const d = await api("/api/config", collect()); CFG = d.config; drawSetup(); $("setupNote").textContent = d.message; drawn.team = null; poll(); }
+  catch (e) { $("setupNote").textContent = e.message; }
+}
+async function resetSetup() {
+  if (!confirm("Reset the whole team setup to the defaults?")) return;
+  const d = await api("/api/config/reset", {}); CFG = d.config; drawSetup(); $("setupNote").textContent = d.message; drawn.team = null; poll();
+}
+
+/* ---------------- wiring ---------------- */
+for (const b of document.querySelectorAll("nav button")) b.onclick = () => {
+  for (const x of document.querySelectorAll("nav button")) x.classList.toggle("on", x === b);
+  for (const t of document.querySelectorAll(".tab")) t.classList.toggle("on", t.id === "tab-" + b.dataset.tab);
+  if (b.dataset.tab === "setup") loadSetup();
+};
+$("startBtn").onclick = () => act("/api/start");
+$("stopBtn").onclick = () => act("/api/stop");
+$("killBtn").onclick = () => { if (confirm("Stop the night shift immediately? The step it is on is lost.")) act("/api/kill"); };
+$("quitBtn").onclick = async () => {
+  if (!confirm("Close the dashboard? A running night shift keeps going.")) return;
   try { await fetch("/api/quit", {method: "POST"}); } catch (e) {}
-  document.body.replaceChildren(el("div", "closed", "The dashboard is closed. You can close this window."));
-});
-$("filter").addEventListener("change", () => { filterValue = $("filter").value; render(); });
+  document.body.replaceChildren(el("p", "muted", "The dashboard is closed. You can close this window."));
+};
+$("filter").onchange = () => { filterValue = $("filter").value; drawn.activity = null; render(); };
+$("consoleBtn").onclick = () => openDrawer("Studio console", [el("pre", "", (S && S.console.length) ? S.console.join("\n") : "Nothing printed yet.")]);
+$("drawerClose").onclick = closeDrawer; $("drawerBack").onclick = closeDrawer;
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+$("ordersBtn").onclick = async () => { const d = await act("/api/orders", {text: $("orders").value}); if (d) $("ordersNote").textContent = d.message; };
+$("saveSetup").onclick = saveSetup; $("resetSetup").onclick = resetSetup;
+window.addEventListener("pagehide", () => navigator.sendBeacon("/api/bye", "{}"));
+api("/api/orders").then((d) => { $("orders").value = d.text || ""; }).catch(() => {});
 poll();
 setInterval(poll, 2000);
 </script>
@@ -689,70 +1009,30 @@ setInterval(poll, 2000);
 """
 
 
-def watch_page():
-    """Stop the dashboard once the window has been closed, but never while a night shift is running.
-    Writes a heartbeat to the log every 10 seconds, so a process that is killed leaves a trace of when it died."""
-    started = time.time()
-    last_beat = 0.0
-    while True:
-        time.sleep(5)
-        if time.time() - last_beat >= 10:
-            last_beat = time.time()
-            seen = "never" if LAST_SEEN is None else f"{int(time.time() - LAST_SEEN)}s ago"
-            say(f"heartbeat: page last seen {seen}; night shift running: {STUDIO.running()}")
-        if STUDIO.running():
-            continue
-        if LAST_SEEN is None:
-            if time.time() - started > 60:
-                say("The dashboard page never connected. Stopping the dashboard.")
-                shutdown_dashboard()
-                return
-        elif time.time() - LAST_SEEN > PAGE_GONE_SECONDS:
-            say("The dashboard window was closed. Stopping the dashboard.")
-            shutdown_dashboard()
-            return
-
-
 def main():
-    import atexit
-    atexit.register(_on_exit, "atexit (normal interpreter exit)")
     global SERVER
+    url = f"http://127.0.0.1:{PORT}/"
     try:
         SERVER = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:
-        say(f"Port {PORT} is already in use. Close the other Night Shift dashboard and try again.")
+        say("The dashboard is already running. Opening its window.")
+        open_window(url)
         return
-    url = f"http://127.0.0.1:{PORT}/"
     say(f"Night Shift dashboard running at {url}")
-
-    browser = find_app_browser()
-    say(f"App window browser: {browser or 'not found'}")
-    if browser:
-        # a separate profile folder keeps this a new window, not a tab in an open browser
-        profile = STUDIO_DIR / "dashboard_profile"
-        subprocess.Popen([browser, f"--app={url}", "--window-size=1280,860",
-                          f"--user-data-dir={profile}", "--no-first-run"])
-    else:
-        say("Chrome and Edge not found. Opening the dashboard in your default browser.")
-        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    open_window(url)
     threading.Thread(target=watch_page, daemon=True).start()
-
     try:
         SERVER.serve_forever()
-        say("Server loop ended normally.")
     except KeyboardInterrupt:
-        say("Stopped with Ctrl+C.")
-    finally:
-        if STUDIO.running():
-            STUDIO.stop()
-        say("Dashboard stopped.")
+        pass
+    say("Dashboard stopped. A running night shift keeps going.")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except BaseException:
-        # With no console (pythonw) a crash would be silent: write it to the log instead.
-        import traceback
-        say("The dashboard crashed:\n" + traceback.format_exc())
+    except BaseException as exc:
+        if not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            import traceback
+            say("The dashboard crashed:\n" + traceback.format_exc())
         raise

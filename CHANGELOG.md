@@ -142,6 +142,75 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.12 - 2026-11-29 - Night Shift studio: team hierarchy, meetings, fix rounds, new dashboard
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: main 0.59.11 (PR #111)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes. A feature-sized change kept at
+  patch level because 0.60.0 is reserved for the code checker)
+
+### Execution status
+Godot was not run. No live model call was made. The studio was run end to end in the build sandbox with the AI library
+replaced by a stand-in that fills every prompt exactly as CrewAI would: default setup (37 steps, two round-table meetings,
+one fix round), a changed setup (13 steps: manager leads, visionary off, check-in meetings hosted by the archivist, a
+reporting loop broken automatically), and a stop request mid-run. The dashboard was served in the sandbox and driven in
+headless Chrome. Nothing here has been seen on the user's PC yet.
+
+### Added / Changed / Fixed / Removed
+- The boss (Claude) now picks the task; the team manager (Gemini) turns it into a work plan. Who leads is a setting.
+- Hierarchy: every member reports to someone. A finished piece of work goes to the member's supervisor, and further up
+  as far as the "hierarchy distance" setting allows. Each member is told where it sits and gets its supervisor's output.
+- Meetings: the visionary hosts them (after planning and after the build by default). Round table: it asks each member a
+  question, they answer, it relays the important points to everyone and sends notes to single members. Check-in: it reads
+  the work and relays (one call). Host, style, timing and attendees are settings.
+- Memory: each member remembers the archivist's records of its last N runs; the visionary keeps 20 by default plus its
+  own meeting notes (studio_memory/, outside the repo).
+- Fix rounds: bug checker and performance tester report to the archivist, who sends one bug report (with old open bugs
+  for the same files) to the programmer; the programmer fixes and resubmits. 1 round by default, up to 3.
+- A member that fails on every provider no longer stops the run unless it is the lead or the programmer.
+- Each run writes run_state.json (every step, status, provider, times, relay) and a heartbeat.
+- After publishing, the studio returns the checkout to its original branch, so the launcher's git pull keeps updating main.
+- The studio reads orders from the dashboard's order box (daily_directives.txt in the studio folder) first.
+- Added `tools/studio/team_defaults.py`: roles, defaults and the saved setup, shared by the studio and the dashboard.
+- Rewrote the dashboard: Live tab (tonight's task, step x of up to y, every step with its provider and time, the team
+  with on/off switches, roadmap progress, meeting relay, activity), Team setup tab (lead, hierarchy distance, fix rounds,
+  meetings, members' supervisor, provider order and memory, live hierarchy tree and call count), Runs tab.
+- Fixed B90: outputs open in a side reader that the 2-second refresh never touches.
+- Fixed B92: the studio runs as its own process; closing the dashboard no longer kills a night shift. Stop finishes the
+  current step first; Force stop ends it at once. The dashboard closes when its window closes.
+- Fixed B93: the lost-connection banner only shows after three missed refreshes and clears itself.
+- Recorded B91 (the launcher's bracket bug, fixed on the user's PC; the launcher is outside the repo).
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/team_defaults.py` | A | Shared team roles, defaults, saved setup and validation |
+| `tools/studio/nightshift_studio.py` | M | Hierarchy, meetings, memory, fix rounds, run state, stop, branch return |
+| `tools/studio/studio_dashboard.py` | M | New dashboard: Live, Team setup, Runs; independent studio process |
+| `docs/BUGS.md` | M | B90 to B93 |
+| `DEVELOPMENT.md` | M | File map rows for the studio files |
+| `project.godot` | M | Version 0.59.12 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.12 |
+| `README.md` | M | Title shows v0.59.12 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the three studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shifts (default setup, changed setup, stop request): all prompts filled, expected steps, relay and
+  notes delivered, memory files written.
+- Dashboard API: state, config save, reporting-circle refusal, lead-off refusal, toggle, orders, output, path refusal,
+  stop flag, start with a crashing studio (shown as failed), quit.
+- Headless Chrome: page renders with no script errors; an opened output stays open through three refreshes; Team setup
+  shows the hierarchy and refuses a circle; closing the window closes the dashboard.
+- Project checks and bug register: see CI.
+- Not done: live model calls, Godot run, the dashboard on Windows.
+
+### Open decisions
+- Default meetings are round tables with every member, which makes a night shift up to 37 calls. Check-in meetings or
+  fewer attendees cut that; the Team setup tab shows the count.
+- show_run.py and studio_app.py (older viewers) still expect the old fixed file names.
+
+
 ## 0.59.11 - 2026-11-29 - Night Shift dashboard: diagnostics for the server stopping
 
 - Author: Claude (Haiku 5.5, model id claude-haiku-5-5), via the Claude desktop app session on the user's PC

@@ -124,6 +124,10 @@ not a structural review or a fix. Full current-state evidence: [REVIEW_CONSOLIDA
 | B86 | Verified | Low | Dialogue / Intake | Mara's rewritten complaint no longer said "overheats", the word the intake slip check (and the player's first clue) uses | 0.59.2 | Automated: First customer suite, GitHub Actions run 46160895420 (commit 44d90e0, 45 suites / 2,761 checks, 0 failures) |
 | B87 | Verified | Low | Counter presentation / Test harness | a customer's slide-in drifted the portrait's width (240.0001) and was read mid-slide by the counter art suite; a second customer arriving mid-slide could also fight the first slide's tween | 0.59.2 | Automated: Counter art suite, GitHub Actions run 46160895420 (commit 44d90e0, 45 suites / 2,761 checks, 0 failures) |
 | B88 | Verified | Low | Counter presentation | while a customer slid in, the portrait's width still read back a hair over 240 px at a fractional x, so the First customer suite's exact 2x check failed when it happened to look mid-slide | 0.59.3 | Automated: First customer suite, GitHub Actions run 46198401378 (commit 8e2a1b6, 45 suites / 2,761 checks, 0 failures) |
+| B90 | Fixed | Medium | Studio dashboard | an opened output panel closed by itself within two seconds and stayed on "Loading..." | 0.59.12 | Headless Chrome check in the build sandbox (not in CI); see details |
+| B91 | Fixed | High | Studio launcher | Night Shift Dashboard.bat closed at once and never started the dashboard | launcher, 29 Nov 2026 | User: the debug launcher worked, this one did not; see details |
+| B92 | Fixed | High | Studio dashboard | a running night shift was killed when the dashboard closed (run 20261129-022724 stopped at Art Polish) | 0.59.12 | Sandbox test: the studio is started as its own process; see details |
+| B93 | Fixed | Low | Studio dashboard | "Lost connection to the dashboard" stayed on screen after a single missed refresh | 0.59.12 | Headless Chrome check in the build sandbox (not in CI); see details |
 
 ## Known limitations and design debt (not closed bugs)
 
@@ -1227,3 +1231,40 @@ then-current design wording do not override the current status, D150 or the late
 - Reproduction: main `a9b7eb0`, run tools/test_first_customer.gd until the check lands mid-slide.
 - Expected / actual: exactly 240 x 344 / 240.0000x x 344.
 - Regression / evidence: the slide moves by whole pixels (`roundf`), as pixel art should, so x + width is exact at every step. Automated: GitHub Actions run 46198401378 (commit 8e2a1b6, 45 suites / 2,761 checks, 0 failures).
+
+### B90 — dashboard output panels closed by themselves
+
+- Found: by the user, 29 November 2026, screen recording on 0.59.10: "once you click them they almost immediately close".
+- Reported by: user; diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: 0.59.12.
+- Root cause: the page rebuilt every team card on each 2-second refresh. The open `<details>` panel was replaced by a closed one, and the text fetched for it went into the element that had just been thrown away, so it stayed on "Loading...".
+- Reproduction: 0.59.10, open "Show output" on any card and wait two seconds.
+- Expected / actual: the output stays open and readable / it closes and shows "Loading...".
+- Regression / evidence: outputs now open in a side reader that refreshes never touch, and each section is redrawn only when its data changed. Headless Chrome in the build sandbox: the reader was still open with its text after 7 seconds (three refreshes). Not yet seen on the user's PC; no automated test in the repo.
+
+### B91 — Night Shift Dashboard.bat closed at once
+
+- Found: by the user, 29 November 2026 (screen recording): a command window flashed and closed; the debug launcher worked.
+- Reported by: user; diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: the launcher on the user's PC (outside the repo), 29 November 2026.
+- Root cause: inside an `if (...)` block the line `echo The Python environment (venv) is missing` contains a `)`. Windows reads it as the end of the block, the rest of the script becomes a syntax error, and cmd aborts the whole script, closing the window before anything is shown.
+- Expected / actual: the dashboard opens / the window closes with nothing started and nothing logged.
+- Regression / evidence: the launcher has no brackets inside its if-blocks and carries a comment saying why. Not yet confirmed on the user's PC.
+
+### B92 — closing the dashboard killed a running night shift
+
+- Found: run 20261129-022724 on the user's PC stopped at Art Polish (step "trying gemini") with no error, while the 0.59.9 dashboard closed.
+- Reported by: run folder and dashboard log; diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: 0.59.12.
+- Root cause: the studio ran as a child of the dashboard, and the dashboard terminated it whenever it shut down. In 0.59.8–0.59.9 the dashboard also shut down as soon as the browser process it launched exited, which Chrome and Edge do at once when they hand the window to a copy already running.
+- Expected / actual: a night shift keeps working until it finishes or the user stops it / it was killed mid-step.
+- Regression / evidence: the studio now starts as its own process with its own heartbeat in run_state.json; the dashboard closes only when its window says goodbye (or after 20 minutes without contact) and never stops a run. Stop asks the studio to stop after the current step; Force stop ends it. Sandbox test: Start, then closing the window, left the studio process running; the stop request ended a simulated run after its current step.
+
+### B93 — the lost-connection banner never cleared
+
+- Found: by the user, 29 November 2026 (screen recording): the banner stayed while the page kept updating.
+- Reported by: user; diagnosed and fixed by Claude (Opus 5.5, model id claude-opus-5-5).
+- Fixed in: 0.59.12.
+- Root cause: a single failed refresh showed the banner, and a successful refresh never removed it.
+- Expected / actual: the banner shows only while the dashboard is unreachable / it stayed for good after one missed refresh.
+- Regression / evidence: the banner appears after three failed refreshes in a row and clears on the next success. Checked in headless Chrome in the build sandbox.
