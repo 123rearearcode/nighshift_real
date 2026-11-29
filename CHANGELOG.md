@@ -37,6 +37,21 @@ the integrating contributor turns them into a numbered entry at merge time.
 
 ## Unreleased
 
+### Scheduled change review — 2026-11-29 (documentation only)
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), in a Claude Code cloud session.
+- Based on: main 0.59.11 (3ad6ef5); reviewed a9f576b..3ad6ef5 (PRs #98–#111, merged without a checker review except
+  #98–#100). Stacked on the checker's PR #112 (B89). The integrator assigns the version.
+- Added: B90–B100 to `docs/BUGS.md`, all Open and found by reading the code (Godot and the studio were not run):
+  B90 shop RAM in a laptop falls back to the drawer (Medium); B91 Enter at NightBoot switches the PC off (Medium);
+  B92 Hardware check unreachable on a PC that does not boot (Low); B93 a handed-over PC cannot be sent to the stock
+  room (Medium); B94 Carry takes an item from under a pile (Medium); B95 the thermal manual covers the paste
+  instructions (Low); B96 a returning laptop customer brings a tower (Low); B97 the studio dashboard accepts
+  cross-site POSTs (Medium); B98 the Studio window freezes on a ten-role run (Low); B99 a failed studio apply leaves
+  the tree dirty (Low); B100 the user-reported dashboard stop (Low, cause unknown). Update notes on B80 and B82,
+  which 0.59.2 widens.
+- Files changed: docs/BUGS.md (M), CHANGELOG.md (M).
+
 ### Scheduled performance review — 2026-11-29 (documentation only)
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), performance reviewer, in a Claude Code cloud session.

@@ -125,6 +125,17 @@ not a structural review or a fix. Full current-state evidence: [REVIEW_CONSOLIDA
 | B87 | Verified | Low | Counter presentation / Test harness | a customer's slide-in drifted the portrait's width (240.0001) and was read mid-slide by the counter art suite; a second customer arriving mid-slide could also fight the first slide's tween | 0.59.2 | Automated: Counter art suite, GitHub Actions run 46160895420 (commit 44d90e0, 45 suites / 2,761 checks, 0 failures) |
 | B88 | Verified | Low | Counter presentation | while a customer slid in, the portrait's width still read back a hair over 240 px at a fractional x, so the First customer suite's exact 2x check failed when it happened to look mid-slide | 0.59.3 | Automated: First customer suite, GitHub Actions run 46198401378 (commit 8e2a1b6, 45 suites / 2,761 checks, 0 failures) |
 | B89 | Open | Low | Performance tooling | `tools/profile_bench.gd` silently measures Mara's laptop (case off the table) instead of the tower since 0.59.1, and its two "clamped" scenarios run unclamped since 0.58.4, so its numbers are not comparable with earlier reviews | — | Measured: scheduled performance review 2026-11-29 (Godot 4.7.2 headless, scratch probe); see details |
+| B90 | Open | Medium | Hardware bench / Laptop | A shop RAM stick fitted to a laptop (or a desktop's ram_3) is rebuilt at rotation 0, which those slots refuse, so the next bench visit or "Rearrange drawer" drops it back to the drawer and unfits it | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B91 | Open | Medium | Monitor / Windough | After clicking "Switch PC ON" the power button keeps keyboard focus, so Enter at the NightBoot screen (or on a selected desktop icon) presses it and switches the PC off | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B92 | Open | Low | Monitor / Diagnosis | A PC that does not boot stays on NO SIGNAL with nothing to click, so Hardware check cannot run, yet diagnosis.gd still counts hardware_check as a way to find cooler_contact and psu_too_small | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B93 | Open | Medium | Storage / Counter | A handed-over PC keeps at_counter forever, so "Send to the stock room" (or Unpack) puts it straight back on the counter top while the status says it went to the stock room | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B94 | Open | Medium | Storage / Backpack | Carry (and Pack for a laptop) takes the bottom item out from under a pile without checking blocked(); the laptop on top keeps its "on" link and is drawn floating | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B95 | Open | Low | Bench / Manual | The thermal paste manual (970,500, 300x196) covers the right part of the paste stage's status text, and the mouse wheel over it also turns the held tool | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B96 | Open | Low | Customers / Laptop | A returning laptop customer (Mara) brings a tower: make_ticket_job("") returns before _carry_in, and draw_case's as_laptop refuses scripted people | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B97 | Open | Medium | Studio tooling / Security | The studio dashboard's POST endpoints (/api/start, /api/toggle, /api/stop, /api/quit) check neither Origin nor Host, so any web page the user visits can start a paid run that pushes a branch and opens a draft PR | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B98 | Open | Low | Studio tooling | studio_app.py still lists the old four roles; the first line from a ten-role run (e.g. visionary) raises KeyError in _set_stage inside _poll, which stops the window updating; its history reads 04_review.md, now the art plan | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B99 | Open | Low | Studio tooling | The studio writes files before any git step; a bad roadmap.json or project.godot block, or a failed branch checkout, leaves the changes uncommitted on the current branch and every later run refuses at git_ready | — | Not verified; found by reading the code (checker, main 3ad6ef5) |
+| B100 | Open | Low | Studio tooling | User-reported (0.59.11 changelog): on the user's PC the dashboard server stopped a few seconds after the app window opened, without a logged reason (0.59.10 fixed an earlier stop when Chrome handed off) | — | User report recorded in the 0.59.11 changelog entry; cause unknown |
 
 ## Known limitations and design debt (not closed bugs)
 
@@ -1145,6 +1156,7 @@ then-current design wording do not override the current status, D150 or the late
 - Expected / actual: the backpack change stays / the item returns to where the drawer last saw it. Second path: the drawer's `_input` (line 206) handles left clicks while open even with the backpack (z 60) drawn over it, so clicks on the backpack grid can also pick up or drop drawer items behind it; one Esc closes both. Placement only: no ownership record is duplicated or lost.
 - Fix direction (for the owner): re-read the layout in `open_storage()` (or share one model), and let the drawer ignore input while the backpack is open.
 - Regression / evidence: none yet; a headless test can pack through the backpack, then move an item in the open drawer and check the backpack's item is still packed.
+- Update (checker, main `3ad6ef5`, 29 November 2026): 0.59.2 widens this. `counter_room.gd` `_show_counter_top()` (line 458) re-reads the store, but the drawer still holds its copy from `_ready()` (`under_counter_view.gd` line 58): carry Mara's PC from the backpack at the counter, and the counter top shows it gone while the drawer still has it; the next drawer move undoes the carry.
 
 ### B81 — The cable box spot takes the counter slip's "Next customer" clicks
 
@@ -1166,6 +1178,7 @@ then-current design wording do not override the current status, D150 or the late
 - Reproduction (expected from the code): while a customer is talking at the counter, click "Backpack (B)" or press B.
 - Expected / actual: nothing opens until the dialogue ends, as the blocker's comment says / the backpack (or cable box) opens over the conversation, and Space still advances the dialogue behind it.
 - Regression / evidence: none yet.
+- Update (checker, main `3ad6ef5`, 29 November 2026): 0.59.2 widens this. The right-edge hover (`room_view.gd` lines 151–160) also opens the backpack during a conversation or the intake slip, because `edge_blocked()` (`counter_room.gd` line 182) checks only `storage_open`.
 
 ### B83 — A failed cable box write keeps the supply money spent
 
@@ -1240,3 +1253,112 @@ then-current design wording do not override the current status, D150 or the late
 - Impact: no player-visible effect; it makes performance comparisons mislead. Game code is not affected.
 - Fix direction (for the owner): set `gs.desktop_first_ticket = true` in `profile_bench.gd` before `new_game` (or add separately named laptop scenarios), and rename or replace the two clamped scenarios. Optionally let `_running_a_test_suite()` also match the profiler scripts (tools/profile_ files) (hot file; coordinate first).
 - Regression / evidence: none yet; the profiler could print the job's `layout` and dust bundle count with its results, so a workload change is visible in the output.
+
+### B90 — A shop RAM stick fitted to a laptop falls back into the drawer
+
+- Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PRs #98–#111), 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; Godot was not run
+- Fixed in: — (open; the fix belongs to the code's owner, not the checker)
+- Root cause: B84 (0.59.1) gave customer sticks the turn their slot needs (`customer_pc.gd` lines 64–69, 228), but shop test parts are still rebuilt with `"rotation": 0` in `scripts/night/hardware_view.gd` `_saved_layout()` (line 82) and `_reset_state()` (line 412). Both laptop RAM slots allow only rotation 1 (`scripts/data/pc_layout.gd` lines 34 and 36), so the grid's placement check refuses the stick, it lands in the drawer, and the next `_save_inventory` (lines 116–120) sees the part off its slot and calls `unfit_catalog_stock`.
+- Reproduction (expected from the code): fit a shop RAM stick into Mara's laptop, leave the hardware bench and come back (or press "Rearrange drawer").
+- Expected / actual: the stick stays fitted / it is back in the drawer and no longer fitted. The same applies to a desktop slot that refuses rotation 0. `tools/test_laptops.gd` line 79 covers customer sticks only.
+- Fix direction (for the owner): store or derive the slot's allowed rotation for shop-fitted parts as B84 does for customer parts, and add a laptop shop-stick round trip test.
+- Regression / evidence: none yet.
+
+### B91 — Enter at the NightBoot screen switches the PC off
+
+- Found: 0.59.0 review of PR #99 (head `0905c27`, 28 November 2026); still present on main `3ad6ef5`; filed by the scheduled Code checker 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; Godot was not run
+- Fixed in: — (open)
+- Root cause: `scripts/night/software_view.gd` line 93 makes the power button a normal focusable `Button`, so clicking "Switch PC ON" leaves keyboard focus on it. `scripts/night/windough.gd` `_unhandled_input()` (lines 423–433) handles Enter, but a focused Button takes `ui_accept` (Enter/Space) in the GUI pass first and emits `pressed` → `_power()`.
+- Reproduction (expected from the code): click "Switch PC ON", wait for NightBoot, press Enter.
+- Expected / actual: Windough starts / the PC switches off. Enter on a selected desktop icon fails the same way. `tools/test_windough.gd` line 64 calls `view._power()` directly, so no button has focus in the test.
+- Fix direction (for the owner): set `focus_mode = FOCUS_NONE` on the power button (or release focus after powering on), and add a test that sends a real Enter key event.
+- Regression / evidence: none yet.
+
+### B92 — Hardware check cannot run on a PC that does not boot
+
+- Found: 0.59.0 review of PR #99 (head `0905c27`); still present on main `3ad6ef5`; filed by the scheduled Code checker 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; Godot was not run
+- Fixed in: — (open)
+- Root cause: `scripts/night/windough.gd` line 137 sets `state = "no_signal"` for a PC that does not boot, and nothing can be clicked in that state; the old app buttons are hidden (`software_view.gd` line 127). `scripts/rules/diagnosis.gd` lines 51 (cooler_contact) and 74 (psu_too_small) still list `hardware_check` as a path without needing a boot.
+- Expected / actual: every listed path can be done / Hardware check cannot. It is softened: `software_view.gd` line 241 writes a Boot check to Findings on a failed power-on, and both conditions have another path, so no case is unsolvable.
+- Fix direction (for the owner): either offer the hardware check from the NO SIGNAL state (for example from the USB stick) or drop the path for PCs that do not boot.
+- Regression / evidence: none yet.
+
+### B93 — A handed-over PC cannot be sent to the stock room
+
+- Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PR #102, 0.59.2), 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; Godot was not run
+- Fixed in: — (open)
+- Root cause: `scripts/night/night_session.gd` lines 74–75, 391 and 414 set the job's `at_counter`, and nothing ever clears it (the default `false` is only in `game_state.gd` line 167). `storage_sources.gd` line 42 copies it to the item every time the store is read. `StorageModel.to_room()` (`storage_model.gd` lines 256–260) erases the placement and calls `fill_unplaced()`, whose line 219 puts any `at_counter` item back on `Data.TOP_ID`.
+- Reproduction (expected from the code): with Mara's PC on the counter top or under the counter, select it in the drawer and press "Send to the stock room".
+- Expected / actual: it goes to the first free stock-room shelf / it is back on the counter top, while `under_counter_view.gd` `_send()` (line 179) reports that it went to the stock room. Unpacking it from the backpack or arms (`backpack_view.gd` line 191) does the same. Not a soft-lock: it can still be carried and put down on a shelf.
+- Fix direction (for the owner): clear `at_counter` once the PC is put away (or let `to_room` skip the counter-top rule), and test sending a handed-over PC to the stock room.
+- Regression / evidence: none yet.
+
+### B94 — Carry takes an item out from under a pile
+
+- Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PR #102, 0.59.2), 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; Godot was not run
+- Fixed in: — (open)
+- Root cause: `scripts/view/backpack_view.gd` `carry()` (lines 175–180) erases the placement and calls `place_first(uid, Data.ARMS_ID)` without checking `model.blocked(uid)`, unlike `begin()` and `to_room()`. The laptop on top keeps `"on": <bottom uid>`, and `storage_view.gd` `_world_item` then positions it from an item in the arms.
+- Reproduction (expected from the code): stack a laptop on a desktop in the stock room, open the backpack and press Carry on the desktop.
+- Expected / actual: refused until the top one comes off / the desktop moves to the arms and the laptop is drawn floating above the rack until the layout is reloaded. Packing a laptop that has another laptop on it goes the same way.
+- Fix direction (for the owner): refuse `carry`/`pack` when `blocked(uid) != ""`, and add a stacked carry test.
+- Regression / evidence: none yet.
+
+### B95 — The thermal manual covers the paste stage's instructions
+
+- Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PR #102, 0.59.2), 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code (geometry); Godot was not run
+- Fixed in: — (open)
+- Root cause: `scripts/view/bench_view.gd` line 197 puts the manual at (970,500), size 300x196, z 25. On the paste stage the status label sits at `PANEL_X`, y 540, size 520x95 (`bench_view.gd` lines 313–314), so the manual hides the label's right-hand part. The wheel over the manual also reaches `bench_input.gd` line 59 in `_input`, before the manual's `_gui_input`.
+- Expected / actual: paste instructions and errors are readable / their right-hand part is hidden until the booklet is dragged away, and one scroll turns both the page and the held tool.
+- Regression / evidence: none yet.
+
+### B96 — A returning laptop customer brings a tower
+
+- Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PR #101, 0.59.1), 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; Godot was not run
+- Fixed in: — (open)
+- Root cause: `scripts/state/game_state.gd` line 1181 calls `_carry_in` in `make_ticket_job`, commented "a returning laptop customer brings the laptop again", but the only caller passes `""` (`night_session.gd` line 382), which returns at line 1174 before `_carry_in`. Returning customers' cases come from `draw_case`, where `ticket_generator.gd` `as_laptop` (lines 298–299) refuses scripted people.
+- Expected / actual: Mara comes back with her laptop / she arrives with a tower holding her record's parts. Confidence medium-high; the return path was not run.
+- Regression / evidence: none yet.
+
+### B97 — Any web page can start a studio run through the dashboard
+
+- Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PRs #103–#111), 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; the studio was not run
+- Fixed in: — (open; studio tooling owner)
+- Root cause: `tools/studio/studio_dashboard.py` `do_POST` (lines 411–433) listens on 127.0.0.1 (good) but checks neither `Origin` nor `Host`, and parses the body with `json.loads` whatever its Content-Type, so a `text/plain` cross-site "simple request" (`fetch(..., {method:"POST", mode:"no-cors"})`) reaches `/api/start`, `/api/toggle`, `/api/stop` and `/api/quit`. A DNS-rebinding page can also read `/api/state` (logs and model output).
+- Expected / actual: only the dashboard page can control the studio / any page open in the user's browser can start a paid multi-provider run that ends in `git push` and a draft PR, switch roles off, or stop the dashboard. Browsers' private-network protections may block some of this; not relied on.
+- Fix direction (for the owner): reject requests whose `Host` is not `127.0.0.1:<port>`/`localhost:<port>` or whose `Origin` is present and different; require `Content-Type: application/json` or a per-launch token in a header.
+- Regression / evidence: none yet.
+
+### B98 — The Studio window freezes on a ten-role run
+
+- Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PRs #103–#111), 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; the studio was not run
+- Fixed in: — (open; studio tooling owner)
+- Root cause: `tools/studio/studio_app.py` line 24 still lists `["manager", "designer", "programmer", "reviewer"]`, while `nightshift_studio.py` now runs ten roles (line 76 on). The first stage line for another role (for example `visionary`) raises `KeyError` at `self.role_widgets[role]` (line 308) inside `_poll`, which catches only `queue.Empty`, so `root.after(200, self._poll)` is never scheduled again. Run history also reads `04_review.md` (line 80), now the art plan.
+- Expected / actual: the window follows the run / it stops updating at the first new role, including the end-of-run handling.
+- Regression / evidence: none yet.
+
+### B99 — A half-finished studio apply leaves the working tree dirty
+
+- Found: 0.59.11, scheduled Code checker change review of main `3ad6ef5` (PRs #103–#111), 29 November 2026
+- Reported by: Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled), by reading the code; the studio was not run
+- Fixed in: — (open; studio tooling owner)
+- Root cause: `tools/studio/nightshift_studio.py` writes the programmer's files and the changelog (around lines 702–705) before any git step. If a `FILE:` block for `docs/roadmap.json` is not valid JSON, `update_roadmap` raises; if `project.godot` loses its `config/version` line, `write_version` raises; if `git checkout -b studio/YYYYMMDD-HHMM` fails (two runs in one minute, or the branch exists), the run stops (lines 488–498). Each leaves the changes uncommitted on whatever branch was checked out, and every later run refuses at `git_ready` (line 483). `publish` also branches from local HEAD without fetching, so a stale checkout picks a version that collides with main.
+- Fix direction (for the owner): create the branch first, validate generated JSON/version before writing, and roll back on failure.
+- Regression / evidence: none yet.
+
+### B100 — The dashboard server stops a few seconds after the window opens
+
+- Found: 0.59.11 (user report recorded by the 0.59.11 changelog entry, 29 November 2026); filed by the scheduled Code checker because no row existed (AGENTS rule 6)
+- Reported by: the user, through the Claude desktop app session that wrote 0.59.11; row by Claude (Opus 5.5, model id claude-opus-5-5), Code checker (scheduled)
+- Fixed in: — (open; 0.59.11 adds a heartbeat and exit log to find the cause)
+- Root cause: Unknown. 0.59.10 fixed a different stop (the dashboard quit when Chrome handed off to a running copy and exited); that earlier fix also has no row of its own.
+- Expected / actual: the dashboard stays up while its window is open / "the server stopped a few seconds later without a logged reason".
+- Regression / evidence: none yet; `tools/studio/dashboard_log.txt` on the user's PC should now show the heartbeat and exit reason.
