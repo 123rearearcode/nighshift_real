@@ -142,6 +142,55 @@ the integrating contributor turns them into a numbered entry at merge time.
 - Next action: discuss open choices; compare the implementer's actual branch with confirmed design;
   isolate any necessary changes to existing behaviour in a separate push after discussion. No merge.
 
+## 0.59.14 - 2026-11-29 - Night Shift studio: budgets, spending, Mistral, API keys
+
+- Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC
+- Based on: 0.59.13 (PR #115, not yet merged; this PR includes it)
+- Type: patch (studio tooling under tools/studio/; no game code, art or save changes; 0.60.0 stays reserved for the checker)
+
+### Execution status
+Godot was not run. No live model call was made. Simulated night shifts in the build sandbox (stand-in AI that reports
+12,000 tokens per call) checked: a $0.20 run budget stops the run after the step that crosses it; a member over its own
+budget is skipped while the team carries on; the programmer's fix round is skipped when its budget is used up; Mistral
+that cannot load is skipped and the next provider takes over. The dashboard was driven in headless Chrome against a test
+.env. Prices are list prices found on 29 November 2026; the Gemini 3.8 Flash output price is an estimate.
+
+### Added / Changed / Fixed / Removed
+- Spending: every finished step records its input and output tokens (CrewAI's count) and its cost from a price table.
+  run_state.json keeps totals for the run and per member.
+- Budgets: Start opens a dialog to set the most dollars and/or tokens for this night shift (remembered for next time).
+  The studio checks before every step and stops with status "Budget reached" once the limit is crossed. Each member can
+  also have its own budget per night shift (Team setup); a member over it is skipped, and if the lead or the first
+  programmer step is over, the run stops.
+- Prices: Team setup lists every model in use with its input and output price per million tokens, editable. A model with
+  no price is still counted in tokens and named on the Live tab.
+- Mistral: added as a fourth provider, last in every member's order (default model mistral/mistral-large-latest). It goes
+  through CrewAI's LiteLLM add-on; "Set up Mistral.bat" (outside the repo) installs it for the CrewAI version in use. A
+  provider that cannot load is skipped with a hint instead of failing the step.
+- API keys: Team setup has a box per provider to paste a key. It is written to the .env file in the studio folder (that
+  line only; the old file is kept as .env.backup). The dashboard shows only whether a key is set, never the key.
+- Live tab: spent so far against the budget, tokens and dollars per step, dollars per member. Runs tab: spent per run.
+
+### Files changed
+| File | Change | What |
+|---|---|---|
+| `tools/studio/team_defaults.py` | M | Mistral, prices, cost, run and member budgets |
+| `tools/studio/nightshift_studio.py` | M | Token and cost tracking, budget checks, Mistral key and load fallback |
+| `tools/studio/studio_dashboard.py` | M | Start dialog, spending, budgets, prices, API keys, fourth provider |
+| `project.godot` | M | Version 0.59.14 |
+| `docs/roadmap.json` | M | `about.main` set to 0.59.14 |
+| `README.md` | M | Title shows v0.59.14 |
+| `CHANGELOG.md` | M | This entry |
+
+### Checks performed
+- `python3 -m py_compile` on the studio files: OK. Dashboard page JavaScript: `node --check`: OK.
+- Simulated night shifts: run budget, member budget, critical member budget, Mistral load failure, default setup.
+- Headless Chrome: spending shown per run, step and member; a malformed key refused; a key saved without touching the
+  other lines (backup equal to the old file); budgets and an edited price saved; the Start dialog starts a run with its budget.
+- Project checks and bug register: see CI.
+- Not done: live model calls (so CrewAI's real token counts are unconfirmed), Godot run, the dashboard on Windows.
+
+
 ## 0.59.13 - 2026-11-29 - Night Shift studio: everything configurable in the dashboard
 
 - Author: Claude (Opus 5.5, model id claude-opus-5-5), via the Claude desktop app session on the user's PC

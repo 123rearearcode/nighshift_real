@@ -43,6 +43,7 @@ KEYS = {
     "gemini": os.getenv("GEMINI_API_KEY", "").strip(),
     "openai": os.getenv("OPENAI_API_KEY", "").strip(),
     "anthropic": os.getenv("ANTHROPIC_API_KEY", "").strip(),
+    "mistral": os.getenv("MISTRAL_API_KEY", "").strip(),   # needs: pip install "crewai[litellm]"
 }
 
 # Models, retries and the wait between them are set in the dashboard (team_defaults.py holds the defaults).
@@ -216,6 +217,10 @@ class StopRequested(Exception):
     pass
 
 
+class BudgetReached(Exception):
+    pass
+
+
 def log(message):
     line = f"[{time.strftime('%H:%M:%S')}] {message}"
     print(line, flush=True)
@@ -235,6 +240,8 @@ class RunState:
             "started": time.time(), "alive_at": time.time(), "message": "",
             "planned_steps": planned, "steps": [], "relay": "", "notes": {},
             "task": "", "team": team, "settings": settings,
+            "spent_usd": 0.0, "spent_tokens": 0, "spent_by_role": {}, "unpriced_models": [],
+            "budget_usd": settings["run_budget_usd"], "budget_tokens": settings["run_budget_tokens"],
         }
         self.write()
 
@@ -258,8 +265,17 @@ class RunState:
         self.write()
         return step
 
-    def finish_step(self, step, status, provider="", file=""):
+    def finish_step(self, step, status, provider="", file="", usage=None):
         step.update(status=status, provider=provider, file=file, ended=time.time())
+        if usage:
+            step.update(tokens_in=usage["in"], tokens_out=usage["out"], cost=usage["cost"])
+            self.data["spent_tokens"] += usage["in"] + usage["out"]
+            self.data["spent_usd"] = round(self.data["spent_usd"] + (usage["cost"] or 0.0), 6)
+            mine = self.data["spent_by_role"].setdefault(step["role"], {"usd": 0.0, "tokens": 0})
+            mine["tokens"] += usage["in"] + usage["out"]
+            mine["usd"] = round(mine["usd"] + (usage["cost"] or 0.0), 6)
+            if usage["cost"] is None and usage["model"] not in self.data["unpriced_models"]:
+                self.data["unpriced_models"].append(usage["model"])
         self.write()
 
     def set(self, **values):
@@ -282,6 +298,26 @@ def check_stop():
         raise StopRequested()
 
 
+def check_run_budget():
+    """Stop before the next step once the night shift has spent its budget (set at Start)."""
+    data = STATE.data
+    if data["budget_usd"] and data["spent_usd"] >= data["budget_usd"]:
+        raise BudgetReached(f"Budget reached: ${data['spent_usd']:.2f} of ${data['budget_usd']:.2f} spent.")
+    if data["budget_tokens"] and data["spent_tokens"] >= data["budget_tokens"]:
+        raise BudgetReached(f"Token budget reached: {data['spent_tokens']:,} of {data['budget_tokens']:,} tokens used.")
+
+
+def member_over_budget(role):
+    """A short reason if this member has used up its own budget for this night shift, else ''."""
+    team, _ = team_now()
+    spent = STATE.data["spent_by_role"].get(role, {"usd": 0.0, "tokens": 0})
+    if team[role]["budget_usd"] and spent["usd"] >= team[role]["budget_usd"]:
+        return f"${spent['usd']:.2f} of ${team[role]['budget_usd']:.2f}"
+    if team[role]["budget_tokens"] and spent["tokens"] >= team[role]["budget_tokens"]:
+        return f"{spent['tokens']:,} of {team[role]['budget_tokens']:,} tokens"
+    return ""
+
+
 def team_now():
     return td.load_config(CONFIG_PATH)
 
@@ -293,22 +329,40 @@ def role_enabled(stage):
 
 
 def get_llm(provider, model):
+    """The LLM for a provider and model, None if there is no key. Raises if the provider cannot load."""
     if (provider, model) not in _llm_cache:
-        key = KEYS[provider]
+        key = KEYS.get(provider, "")
         _llm_cache[(provider, model)] = LLM(model=model, api_key=key) if key else None
     return _llm_cache[(provider, model)]
 
 
+def usage_of(result, settings, model):
+    """Tokens and dollars of one finished call, from CrewAI's token count."""
+    metrics = getattr(result, "token_usage", None)
+    tokens_in = int(getattr(metrics, "prompt_tokens", 0) or 0)
+    tokens_out = int(getattr(metrics, "completion_tokens", 0) or 0)
+    if not tokens_in and not tokens_out:
+        tokens_in = int(getattr(metrics, "total_tokens", 0) or 0)
+    return {"in": tokens_in, "out": tokens_out, "model": model,
+            "cost": td.cost_of(settings, model, tokens_in, tokens_out)}
+
+
 def run_stage(stage, description, expected_output, inputs):
     """Run one call for a role. Try its ranked providers in order; the next one takes over if one fails.
-    Returns (text, "provider (model)")."""
+    Returns (text, "provider (model)", usage)."""
     team, settings = team_now()   # read before every call: dashboard changes apply from the next step
     role = td.role_prompt(team, stage)
     retries, delay = settings["retries"], settings["retry_delay"]
     failures = []
     for provider in team[stage]["providers"]:
         model = td.resolve_model(team, settings, stage, provider, os.environ)
-        llm = get_llm(provider, model)
+        try:
+            llm = get_llm(provider, model)
+        except Exception as exc:
+            hint = ' Run "Set up Mistral.bat" to install it.' if provider == "mistral" else ""
+            failures.append(f"{provider}: could not load ({exc}).{hint}")
+            log(f"{stage}: {provider} skipped, it could not load: {str(exc)[:150]}.{hint}")
+            continue
         if llm is None:
             failures.append(f"{provider}: no API key set")
             log(f"{stage}: {provider} skipped, no API key")
@@ -327,8 +381,10 @@ def run_stage(stage, description, expected_output, inputs):
                     raise RuntimeError("empty response")
                 used = f"{provider} ({model})"
                 PROVIDER_USED[stage] = used
-                log(f"{stage}: done via {provider}")
-                return text, used
+                usage = usage_of(result, settings, model)
+                cost = "unknown cost" if usage["cost"] is None else f"${usage['cost']:.4f}"
+                log(f"{stage}: done via {provider} ({usage['in'] + usage['out']} tokens, {cost})")
+                return text, used, usage
             except StopRequested:
                 raise
             except Exception as exc:
@@ -632,16 +688,24 @@ class Shift:
     def step(self, role, kind, title, description, expected, inputs, critical=False):
         """Run one step for a role. Returns its text, or None if the role is off or (non-critical) failed."""
         check_stop()
+        check_run_budget()
         record = STATE.add_step(role, kind, title)
         if not role_enabled(role):
             log(f"{role}: switched off in the dashboard, skipped ({title})")
             STATE.finish_step(record, "skipped")
             return None
+        over = member_over_budget(role)
+        if over:
+            log(f"{role}: its budget is used up ({over}), skipped ({title})")
+            STATE.finish_step(record, "skipped")
+            if critical:
+                raise BudgetReached(f"The {title_of(role)}'s budget is used up ({over}) and the night shift cannot go on without it.")
+            return None
         inputs = dict(inputs, context=self.context, team_notes=self.team_notes(role))
         description += ("\n\nYOUR PLACE IN THE TEAM, WHAT THEY SENT YOU, AND YOUR MEMORY:\n{team_notes}"
                         "\n\nPROJECT CONTEXT:\n{context}")
         try:
-            text, used = run_stage(role, description, expected, inputs)
+            text, used, usage = run_stage(role, description, expected, inputs)
         except StopRequested:
             STATE.finish_step(record, "stopped")
             raise
@@ -653,7 +717,7 @@ class Shift:
             return None
         name = f"{record['n']:02d}_{kind}.md"
         (self.run_dir / name).write_text(text, encoding="utf-8")
-        STATE.finish_step(record, "done", used, name)
+        STATE.finish_step(record, "done", used, name, usage)
         self.latest[role] = text
         self.history.append((role, title, text))
         return text
@@ -752,6 +816,9 @@ def main():
     except StopRequested:
         log("Stopped from the dashboard. The finished steps are in the run folder.")
         STATE.set(status="stopped", message="Stopped from the dashboard.")
+    except BudgetReached as exc:
+        log(f"{exc} The night shift stopped; the finished steps are in the run folder.")
+        STATE.set(status="budget", message=str(exc))
     except Exception as exc:
         log(f"The night shift failed: {str(exc)[:500]}")
         STATE.set(status="failed", message=str(exc)[:2000])

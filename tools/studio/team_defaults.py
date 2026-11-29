@@ -9,8 +9,19 @@ import os
 import re
 from pathlib import Path
 
-PROVIDERS = ["anthropic", "openai", "gemini"]
-PROVIDER_LABELS = {"anthropic": "Claude", "openai": "ChatGPT", "gemini": "Gemini"}
+PROVIDERS = ["anthropic", "openai", "gemini", "mistral"]
+PROVIDER_LABELS = {"anthropic": "Claude", "openai": "ChatGPT", "gemini": "Gemini", "mistral": "Mistral"}
+KEY_VARS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY", "mistral": "MISTRAL_API_KEY"}
+
+# Dollars per million tokens (input, output), list prices checked 29 November 2026. Editable in the dashboard.
+# The Gemini output price is an estimate (only the input price was confirmed); check it on Google's pricing page.
+DEFAULT_PRICES = {
+    "anthropic/claude-opus-5-5": [4.0, 20.0],
+    "anthropic/claude-sonnet-5-5": [2.0, 10.0],
+    "openai/gpt-5.6-terra": [2.0, 12.0],
+    "gemini/gemini-3.8-flash": [0.75, 3.75],
+    "mistral/mistral-large-latest": [0.7, 2.1],
+}
 
 # Run order of the work. The boss picks the task first and reviews last; meetings and fix rounds slot in between.
 ROLE_ORDER = ["reviewer", "manager", "visionary", "designer", "art_director", "art_polish",
@@ -78,6 +89,7 @@ PROVIDER_MODEL_DEFAULTS = {
     "anthropic": ("ANTHROPIC_MODEL", "anthropic/claude-opus-5-5"),
     "openai": ("OPENAI_MODEL", "openai/gpt-5.6-terra"),
     "gemini": ("GEMINI_MODEL", "gemini/gemini-3.8-flash"),
+    "mistral": ("MISTRAL_MODEL", "mistral/mistral-large-latest"),
 }
 # Built-in per-member models: the programmer writes code with Sonnet, so the boss (Opus) reviews a stronger model's way.
 BUILTIN_ROLE_MODELS = {"programmer": {"anthropic": ("PROGRAMMER_ANTHROPIC_MODEL", "anthropic/claude-sonnet-5-5")}}
@@ -85,16 +97,16 @@ MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{3,100}$")
 TEXT_LIMIT = 3000
 
 DEFAULT_TEAM = {
-    "reviewer":     {"providers": ["anthropic", "openai", "gemini"], "reports_to": None,           "memory_runs": 5},
-    "manager":      {"providers": ["gemini", "anthropic", "openai"], "reports_to": "reviewer",     "memory_runs": 3},
-    "visionary":    {"providers": ["openai", "gemini", "anthropic"], "reports_to": "reviewer",     "memory_runs": 20},
-    "designer":     {"providers": ["openai", "gemini", "anthropic"], "reports_to": "manager",      "memory_runs": 3},
-    "art_director": {"providers": ["gemini", "openai", "anthropic"], "reports_to": "manager",      "memory_runs": 3},
-    "art_polish":   {"providers": ["gemini", "anthropic", "openai"], "reports_to": "art_director", "memory_runs": 3},
-    "programmer":   {"providers": ["anthropic", "openai", "gemini"], "reports_to": "manager",      "memory_runs": 3},
-    "bug_checker":  {"providers": ["anthropic", "openai", "gemini"], "reports_to": "archivist",    "memory_runs": 3},
-    "performance":  {"providers": ["openai", "gemini", "anthropic"], "reports_to": "archivist",    "memory_runs": 3},
-    "archivist":    {"providers": ["anthropic", "gemini", "openai"], "reports_to": "reviewer",     "memory_runs": 10},
+    "reviewer":     {"providers": ["anthropic", "openai", "gemini", "mistral"], "reports_to": None,           "memory_runs": 5},
+    "manager":      {"providers": ["gemini", "anthropic", "openai", "mistral"], "reports_to": "reviewer",     "memory_runs": 3},
+    "visionary":    {"providers": ["openai", "gemini", "anthropic", "mistral"], "reports_to": "reviewer",     "memory_runs": 20},
+    "designer":     {"providers": ["openai", "gemini", "anthropic", "mistral"], "reports_to": "manager",      "memory_runs": 3},
+    "art_director": {"providers": ["gemini", "openai", "anthropic", "mistral"], "reports_to": "manager",      "memory_runs": 3},
+    "art_polish":   {"providers": ["gemini", "anthropic", "openai", "mistral"], "reports_to": "art_director", "memory_runs": 3},
+    "programmer":   {"providers": ["anthropic", "openai", "gemini", "mistral"], "reports_to": "manager",      "memory_runs": 3},
+    "bug_checker":  {"providers": ["anthropic", "openai", "gemini", "mistral"], "reports_to": "archivist",    "memory_runs": 3},
+    "performance":  {"providers": ["openai", "gemini", "anthropic", "mistral"], "reports_to": "archivist",    "memory_runs": 3},
+    "archivist":    {"providers": ["anthropic", "gemini", "openai", "mistral"], "reports_to": "reviewer",     "memory_runs": 10},
 }
 
 DEFAULT_SETTINGS = {
@@ -109,7 +121,10 @@ DEFAULT_SETTINGS = {
         "after_build": True,
         "attendees": [],          # empty = every switched-on role except the host
     },
-    "models": {"anthropic": "", "openai": "", "gemini": ""},  # blank = the .env setting, then the built-in id
+    "models": {"anthropic": "", "openai": "", "gemini": "", "mistral": ""},  # blank = the .env setting, then the built-in id
+    "prices": {},             # model id -> [input $, output $] per million tokens; missing = DEFAULT_PRICES
+    "run_budget_usd": 0.0,    # stop a night shift once it has spent this much (0 = no limit)
+    "run_budget_tokens": 0,   # stop a night shift after this many tokens (0 = no limit)
     "retries": 2,             # tries per provider before the next provider takes over
     "retry_delay": 20,        # seconds between tries
     "open_pr": True,          # apply the change and open a draft PR; off = keep the change in the run folder only
@@ -167,6 +182,27 @@ def _clamp(value, low, high, fallback):
         return fallback
 
 
+def _money(value):
+    try:
+        return round(max(0.0, min(100000.0, float(value))), 4)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def price_of(settings, model):
+    """[input, output] dollars per million tokens for a model, or None if unknown."""
+    if model in settings.get("prices", {}):
+        return settings["prices"][model]
+    return DEFAULT_PRICES.get(model)
+
+
+def cost_of(settings, model, tokens_in, tokens_out):
+    price = price_of(settings, model)
+    if not price:
+        return None
+    return (tokens_in * price[0] + tokens_out * price[1]) / 1_000_000
+
+
 def chain_up(team, key):
     """The supervisors above a role, nearest first. Stops at a loop."""
     out, current = [], team[key]["reports_to"]
@@ -197,7 +233,8 @@ def normalise(data):
     team = {}
     for key in ROLE_ORDER:
         role = copy.deepcopy(DEFAULT_TEAM[key])
-        role.update(enabled=True, models={p: "" for p in PROVIDERS}, goal="", backstory="", orders="")
+        role.update(enabled=True, models={p: "" for p in PROVIDERS}, goal="", backstory="", orders="",
+                    budget_usd=0.0, budget_tokens=0)
         raw = saved_roles.get(key, {})
         if isinstance(raw, bool):  # older dashboards stored only on/off
             raw = {"enabled": raw}
@@ -220,6 +257,8 @@ def normalise(data):
                     role["models"][provider] = clean_model(models.get(provider, ""), provider)
                 except ValueError:
                     role["models"][provider] = ""
+            role["budget_usd"] = _money(raw.get("budget_usd", 0))
+            role["budget_tokens"] = _clamp(raw.get("budget_tokens", 0), 0, 100_000_000, 0)
             for field in ("goal", "backstory", "orders"):
                 if isinstance(raw.get(field), str):
                     role[field] = raw[field].strip()[:TEXT_LIMIT]
@@ -254,6 +293,12 @@ def normalise(data):
         settings[name] = _clamp(saved.get(name, settings[name]), *LIMITS[name], settings[name])
     if "open_pr" in saved:
         settings["open_pr"] = bool(saved["open_pr"])
+    settings["run_budget_usd"] = _money(saved.get("run_budget_usd", 0))
+    settings["run_budget_tokens"] = _clamp(saved.get("run_budget_tokens", 0), 0, 1_000_000_000, 0)
+    prices = saved.get("prices", {}) if isinstance(saved.get("prices"), dict) else {}
+    for model, pair in prices.items():
+        if isinstance(model, str) and MODEL_RE.match(model) and isinstance(pair, (list, tuple)) and len(pair) == 2:
+            settings["prices"][model] = [_money(pair[0]), _money(pair[1])]
     return team, settings
 
 
